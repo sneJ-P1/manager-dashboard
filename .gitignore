@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+*.log
+backups/
+data/
+output/
+secrets/
+service-account*.json
+*.pem
+*.key
+.coverage
+htmlcov/

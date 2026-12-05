@@ -1,0 +1,17 @@
+[Unit]
+Description=Run the manager dashboard Compose stack
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=%h/manager-dashboard
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env podman-compose up -d postgres superset ingester
+ExecStop=/usr/bin/env podman-compose stop ingester superset postgres
+TimeoutStartSec=0
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,186 @@
+name: manager-dashboard
+
+services:
+  postgres:
+    image: docker.io/library/postgres:16.16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_BOOTSTRAP_PASSWORD:?Copy .env.example to .env and set passwords}
+      POSTGRES_DB: postgres
+      SUPERSET_DB_PASSWORD: ${SUPERSET_DB_PASSWORD:?Set SUPERSET_DB_PASSWORD in .env}
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:?Set DASHBOARD_DB_PASSWORD in .env}
+      DASHBOARD_INGEST_PASSWORD: ${DASHBOARD_INGEST_PASSWORD:?Set DASHBOARD_INGEST_PASSWORD in .env}
+      DASHBOARD_READER_PASSWORD: ${DASHBOARD_READER_PASSWORD:?Set DASHBOARD_READER_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro,Z
+      - ./infra/postgres/migrations:/migrations:ro,Z
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  superset:
+    image: localhost/manager-dashboard_superset:latest
+    build:
+      context: .
+      dockerfile: infra/superset/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?Set SUPERSET_SECRET_KEY in .env}
+      SUPERSET_LOCAL_ADMIN_PASSWORD: ${SUPERSET_LOCAL_ADMIN_PASSWORD:?Set SUPERSET_LOCAL_ADMIN_PASSWORD in .env}
+      SUPERSET_MANAGER_PASSWORD: ${SUPERSET_MANAGER_PASSWORD:?Set SUPERSET_MANAGER_PASSWORD in .env}
+      SUPERSET_DB_USER: superset_app
+      SUPERSET_DB_PASSWORD: ${SUPERSET_DB_PASSWORD:?Set SUPERSET_DB_PASSWORD in .env}
+      SUPERSET_DB_HOST: postgres
+      SUPERSET_DB_PORT: 5432
+      SUPERSET_DB_NAME: superset_meta
+      DASHBOARD_DB_USER: dashboard_reader
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_READER_PASSWORD:?Set DASHBOARD_READER_PASSWORD in .env}
+      DASHBOARD_DB_HOST: postgres
+      DASHBOARD_DB_PORT: 5432
+      DASHBOARD_DB_NAME: dashboard_data
+      SUPERSET_ROW_LIMIT: ${SUPERSET_ROW_LIMIT:-10000}
+    volumes:
+      - ./infra/superset/superset_config.py:/app/pythonpath/superset_config.py:ro,Z
+    ports:
+      - "127.0.0.1:${SUPERSET_PORT:-8088}:8088"
+    command: ["gunicorn", "--bind", "0.0.0.0:8088", "--workers", "2", "--timeout", "120", "superset.app:create_app()"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=3).read()"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    restart: unless-stopped
+
+  dashboard-provisioner:
+    image: localhost/manager-dashboard_superset:latest
+    profiles:
+      - provision
+    entrypoint: ["python", "/app/pythonpath/provision_dashboard.py"]
+    depends_on:
+      superset:
+        condition: service_healthy
+    environment:
+      SUPERSET_BASE_URL: http://superset:8088
+      SUPERSET_LOCAL_ADMIN_PASSWORD: ${SUPERSET_LOCAL_ADMIN_PASSWORD:?Set SUPERSET_LOCAL_ADMIN_PASSWORD in .env}
+      PYTHONDONTWRITEBYTECODE: "1"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    restart: "no"
+
+  ingester:
+    image: localhost/manager-dashboard_ingester:latest
+    build:
+      context: .
+      dockerfile: ingest/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GOOGLE_SERVICE_ACCOUNT_FILE: /run/secrets/google-service-account.json
+      STATUS_SPREADSHEET_ID: ${STATUS_SPREADSHEET_ID:?Set STATUS_SPREADSHEET_ID in .env}
+      MAIL_REGISTER_SPREADSHEET_ID: ${MAIL_REGISTER_SPREADSHEET_ID:?Set MAIL_REGISTER_SPREADSHEET_ID in .env}
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-300}
+      DASHBOARD_DB_USER: dashboard_ingest
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_INGEST_PASSWORD:?Set DASHBOARD_INGEST_PASSWORD in .env}
+      DASHBOARD_DB_HOST: postgres
+      DASHBOARD_DB_PORT: 5432
+      DASHBOARD_DB_NAME: dashboard_data
+    volumes:
+      - ./secrets:/run/secrets:ro,Z
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    restart: unless-stopped
+
+  weekly-report:
+    image: localhost/manager-dashboard_ingester:latest
+    profiles:
+      - report
+    command: ["report"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DASHBOARD_DB_USER: dashboard_reader
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_READER_PASSWORD:?Set DASHBOARD_READER_PASSWORD in .env}
+      DASHBOARD_DB_HOST: postgres
+      DASHBOARD_DB_PORT: 5432
+      DASHBOARD_DB_NAME: dashboard_data
+      REPORT_DELIVERY_MODE: ${REPORT_DELIVERY_MODE:-simulated}
+      REPORT_SUMMARY_FIELDS: ${REPORT_SUMMARY_FIELDS:-topic_status,short_status}
+      REPORT_RECIPIENT: ${REPORT_RECIPIENT:-pashal19@mail.ru}
+      REPORT_SENDER: ${REPORT_SENDER:-manager-dashboard@example.invalid}
+      REPORT_OUTPUT_DIR: /output
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
+      SMTP_USE_SSL: ${SMTP_USE_SSL:-false}
+      SMTP_TIMEOUT_SECONDS: ${SMTP_TIMEOUT_SECONDS:-20}
+    volumes:
+      - ${REPORT_OUTPUT_PATH:-./output}:/output:rw,Z
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    restart: "no"
+
+  postgres-backup:
+    image: localhost/manager-dashboard_backup:latest
+    build:
+      context: .
+      dockerfile: infra/backup/Dockerfile
+    profiles:
+      - backup
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      RESTIC_REPOSITORY: /repository
+      RESTIC_PASSWORD_FILE: /run/secrets/restic-password
+      RESTIC_CACHE_DIR: /tmp/restic-cache
+      BACKUP_HOSTNAME: ${BACKUP_HOSTNAME:-manager-dashboard}
+      PGHOST: postgres
+      PGPORT: 5432
+      DASHBOARD_DB_USER: dashboard_app
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:?Set DASHBOARD_DB_PASSWORD in .env}
+      SUPERSET_DB_USER: superset_app
+      SUPERSET_DB_PASSWORD: ${SUPERSET_DB_PASSWORD:?Set SUPERSET_DB_PASSWORD in .env}
+    volumes:
+      - ${BACKUP_STORAGE_PATH:?Set BACKUP_STORAGE_PATH in .env}:/repository:rw,Z
+      - ./secrets/restic-password:/run/secrets/restic-password:ro,Z
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=${BACKUP_TMPFS_SIZE:-1g}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+volumes:
+  postgres_data:

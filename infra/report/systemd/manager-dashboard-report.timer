@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the weekly manager dashboard report on Monday morning
+
+[Timer]
+OnCalendar=Mon *-*-* 09:45:00 Europe/Moscow
+Persistent=true
+AccuracySec=30s
+Unit=manager-dashboard-report.service
+
+[Install]
+WantedBy=timers.target

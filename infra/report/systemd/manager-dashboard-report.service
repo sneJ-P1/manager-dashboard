@@ -1,0 +1,12 @@
+[Unit]
+Description=Generate and deliver the weekly manager dashboard report
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/manager-dashboard
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+ExecStart=/usr/bin/env podman-compose --profile report run --rm weekly-report
+TimeoutStartSec=15m
