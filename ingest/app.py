@@ -5,16 +5,19 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 import psycopg2
 import requests
+from google.auth.exceptions import TransportError
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
 from psycopg2.extras import Json
@@ -22,6 +25,7 @@ from psycopg2.extras import Json
 
 LOG = logging.getLogger("dashboard_ingest")
 ADVISORY_LOCK_ID = 78111001
+GOOGLE_TIMEOUT = (12, 25)
 GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets.readonly",
     "https://www.googleapis.com/auth/drive.metadata.readonly",
@@ -62,15 +66,73 @@ def required(name: str) -> str:
     return value
 
 
-def range_specs() -> list[RangeSpec]:
+def read_layout() -> dict[str, Any]:
+    path = Path(os.environ.get("SOURCE_LAYOUT_FILE", Path(__file__).with_name("source-layout.json")))
+    try:
+        layout = json.loads(path.read_text(encoding="utf-8"))
+        objects = layout["objects"]
+        mail = layout["mail"]
+        sections = mail["sections"]
+        if not isinstance(objects, list) or not objects or not isinstance(sections, list) or not sections:
+            raise ValueError
+        if not all(
+            re.fullmatch(r"[a-z0-9][a-z0-9_-]*", item["id"])
+            and item["sheet"].strip()
+            and type(item["last_row"]) is int
+            and type(item["minimum_blocks"]) is int
+            and 7 <= item["minimum_blocks"] <= item["last_row"]
+            for item in objects
+        ):
+            raise ValueError
+        if len({item["id"] for item in objects}) != len(objects) or len({item["sheet"] for item in objects}) != len(objects):
+            raise ValueError
+        header_rows = [mail["header_row"], mail["current_object_header_row"]]
+        if not mail["sheet"].strip() or not all(type(row) is int and row > 0 for row in header_rows):
+            raise ValueError
+        if not all(
+            part["key"] not in {"headers", "current_header"}
+            and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", part["key"])
+            and part["label"].strip()
+            and all(type(part[key]) is int for key in ("first_row", "last_row", "minimum_rows"))
+            and 0 < part["first_row"] <= part["last_row"]
+            and 0 <= part["minimum_rows"] <= part["last_row"] - part["first_row"] + 1
+            for part in sections
+        ):
+            raise ValueError
+        if len({part["key"] for part in sections}) != len(sections) or len({part["label"] for part in sections}) != len(sections):
+            raise ValueError
+        spans = sorted([(row, row) for row in header_rows] + [(part["first_row"], part["last_row"]) for part in sections])
+        if any(left[1] >= right[0] for left, right in zip(spans, spans[1:])):
+            raise ValueError
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise IngestError("source_layout_invalid") from exc
+    return layout
+
+
+def range_specs(layout: dict[str, Any]) -> list[RangeSpec]:
     status_id = required("STATUS_SPREADSHEET_ID")
     mail_id = required("MAIL_REGISTER_SPREADSHEET_ID")
+    def quoted_sheet(name: str) -> str:
+        return "'" + name.replace("'", "''") + "'"
+
+    mail = layout["mail"]
+    sheet = quoted_sheet(mail["sheet"])
+    header = mail["header_row"]
+    current_header = mail["current_object_header_row"]
     return [
-        RangeSpec("status.garden", "status", status_id, "'Благоустройство теттритории'!A1:B23", 23, 2),
-        RangeSpec("status.building", "status", status_id, "'Реконструкция здания'!A1:B18", 18, 2),
-        RangeSpec("mail.headers", "mail_register", mail_id, "'Структура фиксации писем'!A4:I4", 1, 9),
-        RangeSpec("mail.main", "mail_register", mail_id, "'Структура фиксации писем'!A5:I10", 6, 9),
-        RangeSpec("mail.current", "mail_register", mail_id, "'Структура фиксации писем'!A13:I15", 3, 9),
+        *(
+            RangeSpec(f"status.{item['id']}", "status", status_id,
+                      f"{quoted_sheet(item['sheet'])}!A1:B{item['last_row']}", item["last_row"], 2)
+            for item in layout["objects"]
+        ),
+        RangeSpec("mail.headers", "mail_register", mail_id, f"{sheet}!A{header}:I{header}", 1, 9),
+        RangeSpec("mail.current_header", "mail_register", mail_id, f"{sheet}!I{current_header}", 1, 1),
+        *(
+            RangeSpec(f"mail.{part['key']}", "mail_register", mail_id,
+                      f"{sheet}!A{part['first_row']}:I{part['last_row']}",
+                      part["last_row"] - part["first_row"] + 1, 9)
+            for part in mail["sections"]
+        ),
     ]
 
 
@@ -84,11 +146,21 @@ def pad_values(values: list[list[Any]], rows: int, columns: int) -> list[list[st
         raise IngestError("google_response_out_of_range")
     padded: list[list[str]] = []
     for row in values:
-        normalized = ["" if value is None else str(value) for value in row[:columns]]
+        if not isinstance(row, list) or len(row) > columns or any(
+            value is not None and not isinstance(value, (str, int, float, bool)) for value in row
+        ):
+            raise IngestError("google_invalid_row")
+        normalized = ["" if value is None else str(value) for value in row]
         normalized.extend([""] * (columns - len(normalized)))
         padded.append(normalized)
     padded.extend([[""] * columns for _ in range(rows - len(padded))])
     return padded
+
+
+@lru_cache(maxsize=1)
+def google_session(key_file: Path, _file_version: tuple[int, int]) -> AuthorizedSession:
+    credentials = service_account.Credentials.from_service_account_file(str(key_file), scopes=GOOGLE_SCOPES)
+    return AuthorizedSession(credentials)
 
 
 class SheetsReader:
@@ -96,10 +168,8 @@ class SheetsReader:
         key_file = Path(required("GOOGLE_SERVICE_ACCOUNT_FILE"))
         if not key_file.is_file():
             raise RuntimeError("missing_service_account_file")
-        credentials = service_account.Credentials.from_service_account_file(
-            str(key_file), scopes=GOOGLE_SCOPES
-        )
-        self.session = AuthorizedSession(credentials)
+        stat = key_file.stat()
+        self.session = google_session(key_file, (stat.st_ino, stat.st_mtime_ns))
 
     def read(self, spec: RangeSpec) -> list[list[str]]:
         url = (
@@ -112,8 +182,8 @@ class SheetsReader:
         }
         for attempt in range(3):
             try:
-                response = self.session.get(url, params=params, timeout=(5, 25))
-            except requests.RequestException as exc:
+                response = self.session.get(url, params=params, timeout=GOOGLE_TIMEOUT)
+            except (requests.RequestException, TransportError) as exc:
                 if attempt < 2:
                     time.sleep(2**attempt)
                     continue
@@ -140,9 +210,9 @@ class SheetsReader:
         for attempt in range(3):
             try:
                 response = self.session.get(
-                    url, params={"fields": "modifiedTime"}, timeout=(5, 25)
+                    url, params={"fields": "modifiedTime"}, timeout=GOOGLE_TIMEOUT
                 )
-            except requests.RequestException:
+            except (requests.RequestException, TransportError):
                 if attempt < 2:
                     time.sleep(2**attempt)
                     continue
@@ -190,6 +260,9 @@ def normalize_card(
         raise IngestError("missing_object_title")
     if not rows[2][0].strip() or not rows[3][0].strip():
         raise IngestError("missing_required_status_fields")
+    labels = [normalized_object_title(row[0]) for row in rows if any(cell.strip() for cell in row)]
+    if "" in labels or len(set(labels)) != len(labels):
+        raise IngestError("status_block_label_invalid")
     raw = rows
     return {
         "object_id": object_id,
@@ -205,7 +278,7 @@ def normalize_card(
         "raw_rows": raw,
         "blocks": [
             {
-                "block_key": f"row-{position + 1:02d}",
+                "block_key": "label-" + canonical_hash(normalized_object_title(row[0])),
                 "label": row[0].strip() or None,
                 "value": row[1].strip() or None,
                 "position": position + 1,
@@ -236,7 +309,7 @@ def normalized_object_title(value: str) -> str:
 
 
 def normalize_mail_records(
-    values: dict[str, list[list[str]]], objects: list[dict[str, Any]]
+    values: dict[str, list[list[str]]], objects: list[dict[str, Any]], sections: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     objects_by_title: dict[str, str] = {}
     for item in objects:
@@ -247,12 +320,9 @@ def normalize_mail_records(
 
     records: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    sections = (
-        ("mail.main", "main", "Основные письма", 5),
-        ("mail.current", "current", "Текущая переписка", 13),
-    )
-    for range_key, section_key, section_label, first_sheet_row in sections:
-        for offset, row in enumerate(values[range_key]):
+    for section in sections:
+        first_record = len(records)
+        for offset, row in enumerate(values[f"mail.{section['key']}"]):
             if not any(cell.strip() for cell in row):
                 continue
             direction, number, mail_date, sender, recipient, content, deadline, comment, object_title = row
@@ -264,8 +334,7 @@ def normalize_mail_records(
             object_id = objects_by_title.get(normalized_object_title(object_title))
             if object_id is None:
                 raise IngestError("mail_object_not_found")
-            stable_part = f"{object_id}|{section_key}|{direction}|{number.strip().casefold()}"
-            mail_id = hashlib.sha256(stable_part.encode("utf-8")).hexdigest()
+            mail_id = canonical_hash([object_id, direction, number.strip().casefold()])
             if mail_id in seen_ids:
                 raise IngestError("mail_number_duplicate")
             seen_ids.add(mail_id)
@@ -281,37 +350,89 @@ def normalize_mail_records(
                     "content": content.strip(),
                     "control_deadline": parse_mail_date(deadline, optional=True),
                     "status_comment": comment.strip() or None,
-                    "source_section": section_label,
-                    "position": first_sheet_row + offset,
+                    "source_section": section["label"],
+                    "position": section["first_row"] + offset,
                 }
             )
+        if len(records) - first_record < section["minimum_rows"]:
+            raise IngestError("mail_section_incomplete")
     return records
 
 
 def load_source(
     reader: SheetsReader,
+    layout: dict[str, Any],
+    specs: list[RangeSpec],
 ) -> tuple[
     dict[str, list[list[str]]],
     list[dict[str, Any]],
     list[dict[str, Any]],
     dict[str, datetime | None],
 ]:
-    specs = range_specs()
     values = {spec.key: reader.read(spec) for spec in specs}
     headers = [value.strip().casefold() for value in values["mail.headers"][0]]
-    if headers != EXPECTED_MAIL_HEADERS:
+    if headers != EXPECTED_MAIL_HEADERS or values["mail.current_header"][0][0].strip().casefold() != "объект":
         raise IngestError("mail_register_header_mismatch")
-    objects = [
-        normalize_card("pilot-object-01", "Благоустройство теттритории", values["status.garden"]),
-        normalize_card("pilot-object-02", "Реконструкция здания", values["status.building"]),
-    ]
-    mail_records = normalize_mail_records(values, objects)
+    objects = []
+    for card in layout["objects"]:
+        item = normalize_card(card["id"], card["sheet"], values[f"status.{card['id']}"])
+        if len(item["blocks"]) < card["minimum_blocks"]:
+            raise IngestError("status_card_incomplete")
+        objects.append(item)
+    mail_records = normalize_mail_records(values, objects, layout["mail"]["sections"])
     source_ids = {spec.source_key: spec.spreadsheet_id for spec in specs}
     modified_times = {
         source_key: reader.modified_at(spreadsheet_id)
         for source_key, spreadsheet_id in source_ids.items()
     }
     return values, objects, mail_records, modified_times
+
+
+def validate_replacement(
+    cursor: psycopg2.extensions.cursor,
+    objects: list[dict[str, Any]],
+    mail: list[dict[str, Any]],
+    content_hash: str,
+    confirmed_hash: str | None,
+    run_id: uuid.UUID,
+) -> None:
+    cursor.execute("SELECT object_id FROM object_current")
+    if {row[0] for row in cursor} - {item["object_id"] for item in objects}:
+        raise IngestError("source_object_missing")
+
+    # Keep keys from existing snapshots when the named block or letter is the same.
+    cursor.execute("SELECT object_id, block_key, label FROM status_block_current")
+    existing_blocks = {(row[0], normalized_object_title(row[2] or "")): row[1] for row in cursor}
+    incoming_blocks = set()
+    for item in objects:
+        for block in item["blocks"]:
+            key = (item["object_id"], normalized_object_title(block["label"]))
+            incoming_blocks.add(key)
+            block["block_key"] = existing_blocks.get(key, block["block_key"])
+
+    cursor.execute("SELECT object_id, direction, number, mail_id FROM mail_current")
+    existing_mail = {}
+    for object_id, direction, number, mail_id in cursor:
+        key = (object_id, direction, number.strip().casefold())
+        if key in existing_mail:
+            raise IngestError("existing_mail_identity_ambiguous")
+        existing_mail[key] = mail_id
+    incoming_mail = set()
+    for record in mail:
+        key = (record["object_id"], record["direction"], record["number"].casefold())
+        incoming_mail.add(key)
+        record["mail_id"] = existing_mail.get(key, record["mail_id"])
+
+    missing_blocks = len(existing_blocks.keys() - incoming_blocks)
+    missing_mail = len(existing_mail.keys() - incoming_mail)
+    if missing_blocks or missing_mail:
+        if confirmed_hash != content_hash:
+            LOG.warning(
+                "source_removal_requires_confirmation run_id=%s blocks=%d mail=%d confirmation=%s",
+                run_id, missing_blocks, missing_mail, content_hash,
+            )
+            raise IngestError("source_removal_requires_confirmation")
+        LOG.info("source_removal_confirmed run_id=%s blocks=%d mail=%d", run_id, missing_blocks, missing_mail)
 
 
 def db_connect() -> psycopg2.extensions.connection:
@@ -347,9 +468,7 @@ def update_source_state(
              last_change_observed_at, last_run_id)
         VALUES (%s, %s, %s, %s, %s, %s)
         ON CONFLICT (source_key) DO UPDATE SET
-            source_modified_at = COALESCE(
-                EXCLUDED.source_modified_at, source_state.source_modified_at
-            ),
+            source_modified_at = EXCLUDED.source_modified_at,
             last_change_observed_at = CASE
                 WHEN source_state.content_hash IS DISTINCT FROM EXCLUDED.content_hash
                 THEN EXCLUDED.last_change_observed_at
@@ -409,11 +528,11 @@ def update_object(
     now: datetime,
 ) -> None:
     cursor.execute(
-        "SELECT source_hash FROM object_current WHERE object_id = %s FOR UPDATE",
+        "SELECT source_hash, source_sheet FROM object_current WHERE object_id = %s FOR UPDATE",
         (item["object_id"],),
     )
     old_hash_row = cursor.fetchone()
-    if old_hash_row and old_hash_row[0] == item["source_hash"]:
+    if old_hash_row == (item["source_hash"], item["source_sheet"]):
         return
 
     cursor.execute(
@@ -559,7 +678,7 @@ def replace_mail_current(
     )
 
 
-def sync_once() -> bool:
+def sync_once(confirmed_hash: str | None = None) -> bool:
     run_id = uuid.uuid4()
     started_at = datetime.now(timezone.utc)
     try:
@@ -569,37 +688,46 @@ def sync_once() -> bool:
         return False
     locked = False
     try:
-        with conn.cursor() as cursor:
-            cursor.execute("SELECT pg_try_advisory_lock(%s)", (ADVISORY_LOCK_ID,))
-            locked = bool(cursor.fetchone()[0])
-        if not locked:
-            LOG.info("sync_skipped reason=already_running")
-            return True
-
         try:
-            with conn.cursor() as cursor:
-                cursor.execute(
-                    "INSERT INTO source_ingest_run (run_id, started_at, status) VALUES (%s, %s, 'running')",
-                    (str(run_id), started_at),
-                )
-            conn.commit()
+            with conn:
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT pg_try_advisory_lock(%s)", (ADVISORY_LOCK_ID,))
+                    locked = bool(cursor.fetchone()[0])
+                    cursor.execute(
+                        """
+                        INSERT INTO source_ingest_run (run_id, started_at, completed_at, status, error_code)
+                        VALUES (%s, %s, %s, %s, %s)
+                        """,
+                        (str(run_id), started_at, None if locked else datetime.now(timezone.utc),
+                         "running" if locked else "failed", None if locked else "poll_or_publish_in_progress"),
+                    )
         except Exception as exc:
             conn.rollback()
             LOG.error("sync_failed run_id=%s error_code=%s", run_id, type(exc).__name__.lower())
             return False
+        if not locked:
+            LOG.info("sync_skipped run_id=%s reason=already_running", run_id)
+            return False
         try:
-            values, objects, mail_records, modified_times = load_source(SheetsReader())
+            layout = read_layout()
+            specs = range_specs(layout)
+            values, objects, mail_records, modified_times = load_source(SheetsReader(), layout, specs)
             now = datetime.now(timezone.utc)
-            specs = range_specs()
             source_hashes = {
                 source_key: canonical_hash(
                     {spec.key: values[spec.key] for spec in specs if spec.source_key == source_key}
                 )
                 for source_key in {spec.source_key for spec in specs}
             }
-            overall_hash = canonical_hash(source_hashes)
+            layout_hash = canonical_hash(layout)
+            overall_hash = canonical_hash({
+                "layout": layout_hash,
+                "sources": source_hashes,
+                "books": {spec.source_key: spec.spreadsheet_id for spec in specs},
+            })
             with conn:
                 with conn.cursor() as cursor:
+                    validate_replacement(cursor, objects, mail_records, overall_hash, confirmed_hash, run_id)
                     for source_key, source_hash in source_hashes.items():
                         update_source_state(
                             cursor,
@@ -611,6 +739,10 @@ def sync_once() -> bool:
                         )
                     for spec in specs:
                         update_range(cursor, spec, values[spec.key], now)
+                    cursor.execute(
+                        "DELETE FROM source_range_current WHERE NOT (range_key = ANY(%s))",
+                        ([spec.key for spec in specs],),
+                    )
                     for item in objects:
                         update_object(cursor, item, run_id, now)
                     replace_mail_current(cursor, mail_records, now)
@@ -618,10 +750,11 @@ def sync_once() -> bool:
                         """
                         UPDATE source_ingest_run
                         SET completed_at = %s, status = 'succeeded', range_count = %s,
-                            object_count = %s, content_hash = %s, error_code = NULL
+                            object_count = %s, content_hash = %s, error_code = NULL,
+                            source_layout_hash = %s
                         WHERE run_id = %s
                         """,
-                        (now, len(specs), len(objects), overall_hash, str(run_id)),
+                        (now, len(specs), len(objects), overall_hash, layout_hash, str(run_id)),
                     )
             LOG.info(
                 "sync_succeeded run_id=%s ranges=%d objects=%d content_hash=%s duration_ms=%d",
@@ -635,16 +768,19 @@ def sync_once() -> bool:
         except Exception as exc:
             code = exc.code if isinstance(exc, IngestError) else type(exc).__name__.lower()
             completed_at = datetime.now(timezone.utc)
-            with conn:
-                with conn.cursor() as cursor:
-                    cursor.execute(
-                        """
-                        UPDATE source_ingest_run
-                        SET completed_at = %s, status = 'failed', error_code = %s
-                        WHERE run_id = %s
-                        """,
-                        (completed_at, code[:80], str(run_id)),
-                    )
+            try:
+                with conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute(
+                            """
+                            UPDATE source_ingest_run
+                            SET completed_at = %s, status = 'failed', error_code = %s
+                            WHERE run_id = %s
+                            """,
+                            (completed_at, code[:80], str(run_id)),
+                        )
+            except psycopg2.Error as log_error:
+                LOG.error("sync_log_failed run_id=%s error_code=%s", run_id, type(log_error).__name__.lower())
             LOG.error("sync_failed run_id=%s error_code=%s", run_id, code)
             return False
     finally:
@@ -658,7 +794,36 @@ def sync_once() -> bool:
         conn.close()
 
 
-def publish_once(report_week: date, as_of_date: date) -> bool:
+def rollback_publication(
+    conn: psycopg2.extensions.connection, report_week: date, revision: int, run_id: uuid.UUID,
+) -> None:
+    with conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE published_snapshot AS published
+                SET snapshot_id = snapshot.snapshot_id, updated_at = CURRENT_TIMESTAMP
+                FROM weekly_snapshot AS snapshot
+                WHERE published.report_week = %s AND snapshot.report_week = published.report_week
+                  AND snapshot.revision = %s
+                """,
+                (report_week, revision),
+            )
+            if cursor.rowcount != 1:
+                raise IngestError("snapshot_revision_not_found")
+            cursor.execute(
+                """
+                UPDATE source_ingest_run
+                SET status = 'succeeded', completed_at = CURRENT_TIMESTAMP
+                WHERE run_id = %s
+                """,
+                (str(run_id),),
+            )
+
+
+def publish_once(
+    report_week: date, as_of_date: date | None, *, revision: int | None = None, reason: str | None = None,
+) -> bool:
     run_id = uuid.uuid4()
     started_at = datetime.now(timezone.utc)
     try:
@@ -674,10 +839,11 @@ def publish_once(report_week: date, as_of_date: date) -> bool:
                 cursor.execute(
                     """
                     INSERT INTO source_ingest_run
-                        (run_id, started_at, status, run_type, requested_week)
-                    VALUES (%s, %s, 'running', 'publish', %s)
+                        (run_id, started_at, status, run_type, requested_week,
+                         publication_revision, rollback_reason)
+                    VALUES (%s, %s, 'running', 'publish', %s, %s, %s)
                     """,
-                    (str(run_id), started_at, report_week),
+                    (str(run_id), started_at, report_week, revision, reason),
                 )
 
         with conn.cursor() as cursor:
@@ -688,18 +854,28 @@ def publish_once(report_week: date, as_of_date: date) -> bool:
             raise IngestError("poll_or_publish_in_progress")
         if report_week.weekday() != 0:
             raise IngestError("report_week_must_be_monday")
+        if revision is not None:
+            rollback_publication(conn, report_week, revision, run_id)
+            LOG.info("rollback_succeeded run_id=%s week=%s revision=%s", run_id, report_week, revision)
+            return True
+        if as_of_date is None:
+            raise IngestError("publication_date_missing")
 
         with conn:
             with conn.cursor() as cursor:
-                specs = range_specs()
+                layout = read_layout()
+                layout_hash = canonical_hash(layout)
+                specs = range_specs(layout)
                 expected_source_keys = {spec.source_key for spec in specs}
                 expected_range_keys = {spec.key for spec in specs}
 
                 cursor.execute(
                     """
                     SELECT source_key, last_success_at,
-                           last_success_at >= CURRENT_TIMESTAMP - INTERVAL '30 minutes'
-                    FROM source_state
+                           last_success_at > CURRENT_TIMESTAMP - INTERVAL '30 minutes',
+                           run.source_layout_hash
+                    FROM source_state AS state
+                    JOIN source_ingest_run AS run ON run.run_id = state.last_run_id
                     ORDER BY source_key
                     """
                 )
@@ -708,9 +884,19 @@ def publish_once(report_week: date, as_of_date: date) -> bool:
                     raise IngestError("snapshot_sources_incomplete")
                 if any(not row[2] for row in source_rows):
                     raise IngestError("snapshot_sources_stale")
+                if any(row[3] != layout_hash for row in source_rows):
+                    raise IngestError("snapshot_source_layout_changed")
 
-                cursor.execute("SELECT range_key FROM source_range_current ORDER BY range_key")
-                if {row[0] for row in cursor.fetchall()} != expected_range_keys:
+                cursor.execute(
+                    """
+                    SELECT r.range_key, r.source_key, r.spreadsheet_id, r.range_a1
+                    FROM source_range_current AS r JOIN source_state AS s USING (source_key)
+                    WHERE r.last_checked_at = s.last_success_at
+                    """
+                )
+                if set(cursor.fetchall()) != {
+                    (spec.key, spec.source_key, spec.spreadsheet_id, spec.range_a1) for spec in specs
+                }:
                     raise IngestError("snapshot_ranges_incomplete")
 
                 cursor.execute(
@@ -722,7 +908,7 @@ def publish_once(report_week: date, as_of_date: date) -> bool:
                     """
                 )
                 object_rows = cursor.fetchall()
-                expected_object_ids = {"pilot-object-01", "pilot-object-02"}
+                expected_object_ids = {item["id"] for item in layout["objects"]}
                 if {row[0] for row in object_rows} != expected_object_ids:
                     raise IngestError("snapshot_objects_incomplete")
 
@@ -800,7 +986,7 @@ def publish_once(report_week: date, as_of_date: date) -> bool:
 
                 cursor.execute(
                     """
-                    SELECT snapshot.snapshot_id, snapshot.revision, snapshot.content_hash
+                    SELECT snapshot.snapshot_id, snapshot.revision, snapshot.content_hash, snapshot.as_of_date
                     FROM published_snapshot AS published
                     JOIN weekly_snapshot AS snapshot
                       ON snapshot.report_week = published.report_week
@@ -811,7 +997,7 @@ def publish_once(report_week: date, as_of_date: date) -> bool:
                     (report_week,),
                 )
                 current = cursor.fetchone()
-                if current and current[2].strip() == content_hash:
+                if current and current[2].strip() == content_hash and current[3] == as_of_date:
                     snapshot_id, revision = current[0], current[1]
                     created = False
                 else:
@@ -880,10 +1066,11 @@ def publish_once(report_week: date, as_of_date: date) -> bool:
                     """
                     UPDATE source_ingest_run
                     SET completed_at = CURRENT_TIMESTAMP, status = 'succeeded',
-                        range_count = %s, object_count = %s, content_hash = %s, error_code = NULL
+                        range_count = %s, object_count = %s, content_hash = %s, error_code = NULL,
+                        publication_revision = %s
                     WHERE run_id = %s
                     """,
-                    (len(expected_range_keys), len(objects), content_hash, str(run_id)),
+                    (len(expected_range_keys), len(objects), content_hash, revision, str(run_id)),
                 )
 
         LOG.info(
@@ -944,13 +1131,32 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
     parser = argparse.ArgumentParser(description="Read approved Google Sheets ranges and publish weekly snapshots")
-    parser.add_argument("command", choices=("once", "serve", "publish", "report"), nargs="?", default="serve")
+    parser.add_argument("command", choices=("once", "serve", "publish", "rollback", "report"), nargs="?", default="serve")
     parser.add_argument("--week", type=parse_cli_date)
     parser.add_argument("--as-of-date", type=parse_cli_date)
     parser.add_argument("--sample", action="store_true", help="Build a saved sample from the latest published week; never contact SMTP")
+    parser.add_argument("--confirm-removals", help="Confirm the exact input fingerprint reported by a rejected poll")
+    parser.add_argument("--revision", type=int)
+    parser.add_argument("--reason")
     args = parser.parse_args()
+    if args.command != "rollback" and (args.revision is not None or args.reason is not None):
+        parser.error("--revision and --reason are only valid with rollback")
+    if args.confirm_removals is not None and (
+        args.command != "once" or not re.fullmatch(r"[a-f0-9]{64}", args.confirm_removals)
+    ):
+        parser.error("--confirm-removals requires once and a SHA-256 fingerprint")
     if args.command == "once":
-        return 0 if sync_once() else 1
+        if args.week is not None or args.as_of_date is not None or args.sample:
+            parser.error("once accepts only --confirm-removals")
+        return 0 if sync_once(args.confirm_removals) else 1
+    if args.command == "rollback":
+        if (
+            args.week is None or args.revision is None or args.revision <= 0
+            or not args.reason or not 1 <= len(args.reason.strip()) <= 200
+            or args.as_of_date is not None or args.sample
+        ):
+            parser.error("rollback requires --week, a positive --revision and --reason up to 200 characters")
+        return 0 if publish_once(args.week, None, revision=args.revision, reason=args.reason.strip()) else 1
     if args.command == "publish":
         if args.week is None or args.as_of_date is None or args.sample:
             parser.error("publish requires --week and --as-of-date")

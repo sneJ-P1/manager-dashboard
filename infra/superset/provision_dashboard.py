@@ -205,12 +205,16 @@ def main() -> None:
     if manager_role is None:
         raise RuntimeError("superset_gamma_role_missing")
     manager_role_id = int(manager_role["id"])
+    operator_role = next((role for role in roles if role.get("name") == "DashboardOperator"), None)
+    if operator_role is None:
+        raise RuntimeError("superset_operator_role_missing")
 
     dataset_specs = [
         ("v_object_current", ["title", "topic_status", "short_status", "as_of_date", "source_last_checked_at", "source_is_stale"]),
         ("v_status_block_current", ["title", "label", "value", "position"]),
         ("v_source_health", ["source_key", "last_checked_at", "last_change_observed_at", "is_stale", "problem_link_html", "source_modified_at"]),
-        ("v_ingest_log", ["started_at", "completed_at", "status", "range_count", "object_count", "error_code", "run_type", "requested_week"]),
+        ("v_ingest_log", ["run_id", "started_at", "completed_at", "status", "range_count", "object_count",
+                          "error_code", "run_type", "requested_week", "publication_revision", "rollback_reason", "started_on"]),
         ("v_published_weeks", ["report_week", "as_of_date", "revision", "published_at", "object_count"]),
         ("v_object_by_week", ["report_week", "snapshot_as_of_date", "revision", "title", "topic_status", "short_status", "as_of_date"]),
         ("v_status_block_by_week", ["report_week", "snapshot_as_of_date", "revision", "title", "label", "value", "position"]),
@@ -871,11 +875,14 @@ def main() -> None:
         api.request("PUT", f"/api/v1/chart/{health_chart_id}", json=health_chart_payload)
 
     log_columns = [
+        "run_id",
         "started_at",
         "completed_at",
         "status",
         "run_type",
         "requested_week",
+        "publication_revision",
+        "rollback_reason",
         "range_count",
         "object_count",
         "error_code",
@@ -908,6 +915,7 @@ def main() -> None:
     for filter_id, name, column in (
         ("NATIVE_FILTER-log-status", "Результат", "status"),
         ("NATIVE_FILTER-log-type", "Тип операции", "run_type"),
+        ("NATIVE_FILTER-log-day", "Дата запуска (МСК)", "started_on"),
     ):
         log_filters.append(
             {
@@ -950,7 +958,7 @@ def main() -> None:
             ensure_ascii=False,
         ),
         "published": True,
-        "roles": [],
+        "roles": [int(operator_role["id"])],
     }
     dashboards = api.request("GET", "/api/v1/dashboard/").get("result", [])
     log_dashboard = next(

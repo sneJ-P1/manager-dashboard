@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import html
 import json
 import logging
 import os
 import smtplib
 import ssl
+import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -79,7 +81,7 @@ def _db_connect() -> psycopg2.extensions.connection:
             host=os.environ.get("DASHBOARD_DB_HOST", "postgres"),
             port=int(os.environ.get("DASHBOARD_DB_PORT", "5432")),
             dbname=os.environ.get("DASHBOARD_DB_NAME", "dashboard_data"),
-            user=os.environ.get("DASHBOARD_DB_USER", "dashboard_reader"),
+            user=os.environ.get("DASHBOARD_DB_USER", "dashboard_report"),
             password=password,
             connect_timeout=10,
             application_name="manager-dashboard-report",
@@ -126,6 +128,7 @@ def _rows_for_week(
 def load_report_data(report_week: date | None) -> ReportData:
     conn = _db_connect()
     try:
+        conn.set_session(isolation_level="REPEATABLE READ", readonly=True)
         with conn.cursor() as cursor:
             if report_week is None:
                 cursor.execute(
@@ -556,7 +559,7 @@ def _valid_address(value: str, *, allow_invalid: bool = False) -> str:
     return address
 
 
-def _build_email(data: ReportData, pdf_path: Path, simulated: bool) -> EmailMessage:
+def _build_email(data: ReportData, pdf_path: Path, simulated: bool, filename: str) -> EmailMessage:
     recipient = _valid_address(os.environ.get("REPORT_RECIPIENT", "pashal19@mail.ru"))
     sender = os.environ.get("REPORT_SENDER", "").strip()
     if not sender and simulated:
@@ -585,7 +588,7 @@ def _build_email(data: ReportData, pdf_path: Path, simulated: bool) -> EmailMess
     )
     message.add_attachment(
         pdf_path.read_bytes(), maintype="application", subtype="pdf",
-        filename=pdf_path.name,
+        filename=filename,
     )
     return message
 
@@ -667,6 +670,28 @@ def _append_log(root: Path, record: dict[str, Any]) -> None:
         os.chmod(log_path, 0o600)
 
 
+def _reserve_delivery(root: Path, data: ReportData, message: EmailMessage, run_id: str) -> Path:
+    directory = root / "log" / "delivery-reservations"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    recipient_hash = hashlib.sha256(str(message["To"]).encode("utf-8")).hexdigest()
+    path = directory / f"{data.report_week.isoformat()}-r{data.revision}-{recipient_hash}.json"
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as exc:
+        raise ReportError("smtp_delivery_already_reserved") from exc
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        json.dump({"run_id": run_id, "message_id": message["Message-ID"]}, file)
+        file.flush()
+        os.fsync(file.fileno())
+    for parent in (directory, directory.parent, root):
+        directory_descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_descriptor)
+        finally:
+            os.close(directory_descriptor)
+    return path
+
+
 def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
     run_id = str(uuid.uuid4())
     started_at = datetime.now(TZ)
@@ -674,6 +699,8 @@ def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
     smtp_attempted = False
     delivery_unknown = False
     mode = "simulated"
+    data = None
+    message = None
     try:
         output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(output_root, 0o700)
@@ -692,14 +719,34 @@ def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
             base_name = "sample-weekly-object-report"
         else:
             base_name = f"weekly-object-report-{data.report_week.isoformat()}-r{data.revision}"
-        pdf_path = output_root / "pdf" / f"{base_name}.pdf"
-        eml_path = output_root / "email" / f"{base_name}.eml"
-        page_count = _build_pdf(data, pdf_path, is_simulated, summary_fields)
-        message = _build_email(data, pdf_path, is_simulated)
-        _write_private(eml_path, message.as_bytes(policy=SMTP))
-        if mode == "smtp":
-            smtp_attempted = True
-            _smtp_send(message)
+        archive_root = output_root if is_simulated else output_root / "smtp" / run_id
+        pdf_path = archive_root / "pdf" / f"{base_name}.pdf"
+        eml_path = archive_root / "email" / f"{base_name}.eml"
+        with tempfile.TemporaryDirectory(dir=output_root) as temporary:
+            staging = Path(temporary)
+            temporary_pdf = staging / pdf_path.name
+            page_count = _build_pdf(data, temporary_pdf, is_simulated, summary_fields)
+            message = _build_email(data, temporary_pdf, is_simulated, pdf_path.name)
+            temporary_email = staging / eml_path.name
+            _write_private(temporary_email, message.as_bytes(policy=SMTP))
+            reservation = _reserve_delivery(output_root, data, message, run_id) if mode == "smtp" else None
+            try:
+                pdf_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                eml_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.replace(temporary_pdf, pdf_path)
+                os.replace(temporary_email, eml_path)
+            except OSError:
+                if reservation is not None:
+                    reservation.unlink()
+                raise
+            if reservation is not None:
+                smtp_attempted = True
+                try:
+                    _smtp_send(message)
+                except ReportError as exc:
+                    if not exc.delivery_uncertain:
+                        reservation.unlink()
+                    raise
         status = "simulated" if is_simulated else "accepted_by_relay"
         completed_at = datetime.now(TZ)
         record = {
@@ -711,6 +758,7 @@ def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
             "report_week": data.report_week.isoformat(),
             "revision": data.revision,
             "recipient": message["To"],
+            "message_id": message["Message-ID"],
             "status": status,
             "smtp_attempted": smtp_attempted,
             "smtp_accepted": status == "accepted_by_relay",
@@ -762,6 +810,10 @@ def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
         "delivery_confirmed": False,
         "error_code": error_code,
     }
+    if data is not None:
+        record.update(report_week=data.report_week.isoformat(), revision=data.revision)
+    if message is not None:
+        record.update(recipient=str(message["To"]), message_id=message["Message-ID"])
     try:
         _append_log(output_root, record)
     except OSError as exc:

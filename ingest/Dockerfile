@@ -10,8 +10,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY ingest/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir --disable-pip-version-check -r /app/requirements.txt
+RUN mkdir -p /run/config \
+    && touch /run/secrets/google-service-account.json /run/config/source-layout.json
 COPY ingest/app.py /app/app.py
 COPY ingest/report.py /app/report.py
+COPY ingest/source-layout.json /app/source-layout.json
 
 ENTRYPOINT ["python", "/app/app.py"]
 CMD ["serve"]

@@ -26,6 +26,7 @@ RUN uv pip install --python /app/.venv/bin/python --no-deps \
 COPY --chown=superset:superset infra/superset/entrypoint.sh /entrypoint.sh
 COPY --chown=superset:superset infra/superset/register_dashboard_db.py /app/pythonpath/register_dashboard_db.py
 COPY --chown=superset:superset infra/superset/provision_dashboard.py /app/pythonpath/provision_dashboard.py
+COPY --chown=superset:superset infra/superset/ensure_operator_role.py /app/pythonpath/ensure_operator_role.py
 RUN chmod 0755 /entrypoint.sh
 USER superset
 ENTRYPOINT ["/entrypoint.sh"]

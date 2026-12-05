@@ -11,6 +11,7 @@ services:
       DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:?Set DASHBOARD_DB_PASSWORD in .env}
       DASHBOARD_INGEST_PASSWORD: ${DASHBOARD_INGEST_PASSWORD:?Set DASHBOARD_INGEST_PASSWORD in .env}
       DASHBOARD_READER_PASSWORD: ${DASHBOARD_READER_PASSWORD:?Set DASHBOARD_READER_PASSWORD in .env}
+      DASHBOARD_REPORT_PASSWORD: ${DASHBOARD_REPORT_PASSWORD:?Set DASHBOARD_REPORT_PASSWORD in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro,Z
@@ -33,8 +34,9 @@ services:
     environment:
       SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
       SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?Set SUPERSET_SECRET_KEY in .env}
-      SUPERSET_LOCAL_ADMIN_PASSWORD: ${SUPERSET_LOCAL_ADMIN_PASSWORD:?Set SUPERSET_LOCAL_ADMIN_PASSWORD in .env}
-      SUPERSET_MANAGER_PASSWORD: ${SUPERSET_MANAGER_PASSWORD:?Set SUPERSET_MANAGER_PASSWORD in .env}
+      SUPERSET_BOOTSTRAP_LOCAL_USERS: ${SUPERSET_BOOTSTRAP_LOCAL_USERS:-true}
+      SUPERSET_LOCAL_ADMIN_PASSWORD: ${SUPERSET_LOCAL_ADMIN_PASSWORD:-}
+      SUPERSET_MANAGER_PASSWORD: ${SUPERSET_MANAGER_PASSWORD:-}
       SUPERSET_DB_USER: superset_app
       SUPERSET_DB_PASSWORD: ${SUPERSET_DB_PASSWORD:?Set SUPERSET_DB_PASSWORD in .env}
       SUPERSET_DB_HOST: postgres
@@ -73,7 +75,8 @@ services:
         condition: service_healthy
     environment:
       SUPERSET_BASE_URL: http://superset:8088
-      SUPERSET_LOCAL_ADMIN_PASSWORD: ${SUPERSET_LOCAL_ADMIN_PASSWORD:?Set SUPERSET_LOCAL_ADMIN_PASSWORD in .env}
+      SUPERSET_LOCAL_ADMIN_USERNAME: ${SUPERSET_PROVISION_USERNAME:-local-admin}
+      SUPERSET_LOCAL_ADMIN_PASSWORD: ${SUPERSET_PROVISION_PASSWORD:-${SUPERSET_LOCAL_ADMIN_PASSWORD:-}}
       PYTHONDONTWRITEBYTECODE: "1"
     read_only: true
     cap_drop:
@@ -94,6 +97,7 @@ services:
         condition: service_healthy
     environment:
       GOOGLE_SERVICE_ACCOUNT_FILE: /run/secrets/google-service-account.json
+      SOURCE_LAYOUT_FILE: /run/config/source-layout.json
       STATUS_SPREADSHEET_ID: ${STATUS_SPREADSHEET_ID:?Set STATUS_SPREADSHEET_ID in .env}
       MAIL_REGISTER_SPREADSHEET_ID: ${MAIL_REGISTER_SPREADSHEET_ID:?Set MAIL_REGISTER_SPREADSHEET_ID in .env}
       POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-300}
@@ -103,7 +107,8 @@ services:
       DASHBOARD_DB_PORT: 5432
       DASHBOARD_DB_NAME: dashboard_data
     volumes:
-      - ./secrets:/run/secrets:ro,Z
+      - ./secrets/google-service-account.json:/run/secrets/google-service-account.json:ro,Z
+      - ${SOURCE_LAYOUT_PATH:-./ingest/source-layout.json}:/run/config/source-layout.json:ro,Z
     read_only: true
     cap_drop:
       - ALL
@@ -122,8 +127,8 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DASHBOARD_DB_USER: dashboard_reader
-      DASHBOARD_DB_PASSWORD: ${DASHBOARD_READER_PASSWORD:?Set DASHBOARD_READER_PASSWORD in .env}
+      DASHBOARD_DB_USER: dashboard_report
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_REPORT_PASSWORD:?Set DASHBOARD_REPORT_PASSWORD in .env}
       DASHBOARD_DB_HOST: postgres
       DASHBOARD_DB_PORT: 5432
       DASHBOARD_DB_NAME: dashboard_data

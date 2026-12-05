@@ -14,3 +14,4 @@ SET ROLE dashboard_app;
 \i /migrations/011-object-detail-dashboard.sql
 \i /migrations/012-object-mail-detail.sql
 RESET ROLE;
+\i /migrations/013-reliable-publication.sql

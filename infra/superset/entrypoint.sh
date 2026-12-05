@@ -3,7 +3,9 @@ set -eu
 
 superset db upgrade
 
-if ! superset fab list-users 2>/dev/null | grep -Eq '^username:[[:space:]]*local-admin([[:space:]]|$)'; then
+if [ "${SUPERSET_BOOTSTRAP_LOCAL_USERS:-true}" = true ] &&
+    ! superset fab list-users 2>/dev/null | grep -Eq '^username:[[:space:]]*local-admin([[:space:]]|$)'; then
+    : "${SUPERSET_LOCAL_ADMIN_PASSWORD:?Set a local administrator password}"
     superset fab create-admin \
         --username local-admin \
         --firstname Local \
@@ -14,7 +16,9 @@ fi
 
 superset init
 
-if ! superset fab list-users 2>/dev/null | grep -Eq '^username:[[:space:]]*manager-demo([[:space:]]|$)'; then
+if [ "${SUPERSET_BOOTSTRAP_LOCAL_USERS:-true}" = true ] &&
+    ! superset fab list-users 2>/dev/null | grep -Eq '^username:[[:space:]]*manager-demo([[:space:]]|$)'; then
+    : "${SUPERSET_MANAGER_PASSWORD:?Set a local manager password}"
     superset fab create-user \
         --username manager-demo \
         --firstname Пилотный \
@@ -24,5 +28,6 @@ if ! superset fab list-users 2>/dev/null | grep -Eq '^username:[[:space:]]*manag
         --password "$SUPERSET_MANAGER_PASSWORD"
 fi
 
+python /app/pythonpath/ensure_operator_role.py
 python /app/pythonpath/register_dashboard_db.py
 exec "$@"
