@@ -12,9 +12,9 @@ COPY ingest/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir --disable-pip-version-check -r /app/requirements.txt
 RUN mkdir -p /run/config \
     && touch /run/secrets/google-service-account.json /run/config/source-layout.json
-COPY ingest/app.py /app/app.py
-COPY ingest/report.py /app/report.py
-COPY ingest/source-layout.json /app/source-layout.json
+COPY ingest/app.py ingest/pipeline_db.py ingest/polling.py ingest/publication.py \
+     ingest/report.py ingest/report_data.py ingest/report_pdf.py ingest/sheets_source.py \
+     ingest/source-layout.json /app/
 
 ENTRYPOINT ["python", "/app/app.py"]
 CMD ["serve"]

@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import time
+from dataclasses import dataclass
+from datetime import date, datetime
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import requests
+from google.auth.exceptions import TransportError
+from google.auth.transport.requests import AuthorizedSession
+from google.oauth2 import service_account
+
+
+LOG = logging.getLogger("dashboard_ingest")
+GOOGLE_TIMEOUT = (12, 25)
+GOOGLE_RETRY_STATUSES = {429, 500, 502, 503, 504}
+GOOGLE_SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets.readonly",
+    "https://www.googleapis.com/auth/drive.metadata.readonly",
+]
+EXPECTED_MAIL_HEADERS = [
+    "вх/исх",
+    "№",
+    "дата",
+    "отправитель/подписант",
+    "адресат/кому",
+    "содержание",
+    "контрольный срок (при наличии)",
+    "статус/комментарий",
+    "объект",
+]
+
+
+class IngestError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class RangeSpec:
+    key: str
+    source_key: str
+    spreadsheet_id: str
+    range_a1: str
+    rows: int
+    columns: int
+
+
+def required(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise RuntimeError(f"missing_config_{name.lower()}")
+    return value
+
+
+def read_layout() -> dict[str, Any]:
+    path = Path(os.environ.get("SOURCE_LAYOUT_FILE", Path(__file__).with_name("source-layout.json")))
+    try:
+        layout = json.loads(path.read_text(encoding="utf-8"))
+        objects = layout["objects"]
+        mail = layout["mail"]
+        sections = mail["sections"]
+        if not isinstance(objects, list) or not objects or not isinstance(sections, list) or not sections:
+            raise ValueError
+        if not all(
+            re.fullmatch(r"[a-z0-9][a-z0-9_-]*", item["id"])
+            and item["sheet"].strip()
+            and type(item["last_row"]) is int
+            and type(item["minimum_blocks"]) is int
+            and 7 <= item["minimum_blocks"] <= item["last_row"]
+            for item in objects
+        ):
+            raise ValueError
+        if len({item["id"] for item in objects}) != len(objects) or len({item["sheet"] for item in objects}) != len(objects):
+            raise ValueError
+        header_rows = [mail["header_row"], mail["current_object_header_row"]]
+        if not mail["sheet"].strip() or not all(type(row) is int and row > 0 for row in header_rows):
+            raise ValueError
+        if not all(
+            part["key"] not in {"headers", "current_header"}
+            and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", part["key"])
+            and part["label"].strip()
+            and all(type(part[key]) is int for key in ("first_row", "last_row", "minimum_rows"))
+            and 0 < part["first_row"] <= part["last_row"]
+            and 0 <= part["minimum_rows"] <= part["last_row"] - part["first_row"] + 1
+            for part in sections
+        ):
+            raise ValueError
+        if len({part["key"] for part in sections}) != len(sections) or len({part["label"] for part in sections}) != len(sections):
+            raise ValueError
+        spans = sorted([(row, row) for row in header_rows] + [(part["first_row"], part["last_row"]) for part in sections])
+        if any(left[1] >= right[0] for left, right in zip(spans, spans[1:])):
+            raise ValueError
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise IngestError("source_layout_invalid") from exc
+    return layout
+
+
+def range_specs(layout: dict[str, Any]) -> list[RangeSpec]:
+    status_id = required("STATUS_SPREADSHEET_ID")
+    mail_id = required("MAIL_REGISTER_SPREADSHEET_ID")
+    def quoted_sheet(name: str) -> str:
+        return "'" + name.replace("'", "''") + "'"
+
+    mail = layout["mail"]
+    sheet = quoted_sheet(mail["sheet"])
+    header = mail["header_row"]
+    current_header = mail["current_object_header_row"]
+    return [
+        *(
+            RangeSpec(f"status.{item['id']}", "status", status_id,
+                      f"{quoted_sheet(item['sheet'])}!A1:B{item['last_row']}", item["last_row"], 2)
+            for item in layout["objects"]
+        ),
+        RangeSpec("mail.headers", "mail_register", mail_id, f"{sheet}!A{header}:I{header}", 1, 9),
+        RangeSpec("mail.current_header", "mail_register", mail_id, f"{sheet}!I{current_header}", 1, 1),
+        *(
+            RangeSpec(f"mail.{part['key']}", "mail_register", mail_id,
+                      f"{sheet}!A{part['first_row']}:I{part['last_row']}",
+                      part["last_row"] - part["first_row"] + 1, 9)
+            for part in mail["sections"]
+        ),
+    ]
+
+
+def canonical_hash(value: Any) -> str:
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def pad_values(values: list[list[Any]], rows: int, columns: int) -> list[list[str]]:
+    if len(values) > rows:
+        raise IngestError("google_response_out_of_range")
+    padded: list[list[str]] = []
+    for row in values:
+        if not isinstance(row, list) or len(row) > columns or any(
+            value is not None and not isinstance(value, (str, int, float, bool)) for value in row
+        ):
+            raise IngestError("google_invalid_row")
+        normalized = ["" if value is None else str(value) for value in row]
+        normalized.extend([""] * (columns - len(normalized)))
+        padded.append(normalized)
+    padded.extend([[""] * columns for _ in range(rows - len(padded))])
+    return padded
+
+
+@lru_cache(maxsize=1)
+def google_session(key_file: Path, _file_version: tuple[int, int]) -> AuthorizedSession:
+    credentials = service_account.Credentials.from_service_account_file(str(key_file), scopes=GOOGLE_SCOPES)
+    return AuthorizedSession(credentials)
+
+
+class SheetsReader:
+    def __init__(self) -> None:
+        key_file = Path(required("GOOGLE_SERVICE_ACCOUNT_FILE"))
+        if not key_file.is_file():
+            raise RuntimeError("missing_service_account_file")
+        stat = key_file.stat()
+        self.session = google_session(key_file, (stat.st_ino, stat.st_mtime_ns))
+
+    def _get(self, url: str, params: dict[str, str]) -> requests.Response:
+        for delay in (1, 2):
+            try:
+                response = self.session.get(url, params=params, timeout=GOOGLE_TIMEOUT)
+            except (requests.RequestException, TransportError):
+                pass
+            else:
+                if response.status_code not in GOOGLE_RETRY_STATUSES:
+                    return response
+            time.sleep(delay)
+        return self.session.get(url, params=params, timeout=GOOGLE_TIMEOUT)
+
+    def read(self, spec: RangeSpec) -> list[list[str]]:
+        url = (
+            "https://sheets.googleapis.com/v4/spreadsheets/"
+            f"{quote(spec.spreadsheet_id, safe='')}/values/{quote(spec.range_a1, safe='')}"
+        )
+        params = {
+            "valueRenderOption": "FORMATTED_VALUE",
+            "dateTimeRenderOption": "FORMATTED_STRING",
+        }
+        try:
+            response = self._get(url, params)
+        except (requests.RequestException, TransportError) as exc:
+            raise IngestError("google_network_error") from exc
+        if not response.ok:
+            raise IngestError(f"google_http_{response.status_code}")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise IngestError("google_invalid_json") from exc
+        if not isinstance(payload, dict) or "error" in payload:
+            raise IngestError("google_invalid_response")
+        values = payload.get("values", [])
+        if not isinstance(values, list):
+            raise IngestError("google_invalid_values")
+        return pad_values(values, spec.rows, spec.columns)
+
+    def modified_at(self, spreadsheet_id: str) -> datetime | None:
+        url = f"https://www.googleapis.com/drive/v3/files/{quote(spreadsheet_id, safe='')}"
+        try:
+            response = self._get(url, {"fields": "modifiedTime"})
+        except (requests.RequestException, TransportError):
+            LOG.warning("drive_metadata_unavailable error_code=drive_network_error")
+            return None
+        if not response.ok:
+            LOG.warning("drive_metadata_unavailable error_code=drive_http_%s", response.status_code)
+            return None
+        try:
+            modified_time = response.json().get("modifiedTime")
+            return datetime.fromisoformat(modified_time.replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            LOG.warning("drive_metadata_unavailable error_code=drive_invalid_response")
+            return None
+
+
+def parse_as_of_date(value: str) -> date | None:
+    value = value.strip()
+    if not value:
+        return None
+    for pattern in ("%d.%m.%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(value, pattern).date()
+        except ValueError:
+            pass
+    raise IngestError("invalid_explicit_as_of_date")
+
+
+def normalize_card(
+    object_id: str,
+    sheet_name: str,
+    rows: list[list[str]],
+) -> dict[str, Any]:
+    title = rows[0][0].strip()
+    if not title:
+        raise IngestError("missing_object_title")
+    if not rows[2][0].strip() or not rows[3][0].strip():
+        raise IngestError("missing_required_status_fields")
+    labels = [normalized_object_title(row[0]) for row in rows if any(cell.strip() for cell in row)]
+    if "" in labels or len(set(labels)) != len(labels):
+        raise IngestError("status_block_label_invalid")
+    raw = rows
+    return {
+        "object_id": object_id,
+        "title": title,
+        "short_status": rows[2][1].strip() or None,
+        "topic_status": rows[3][1].strip() or None,
+        "basis": rows[5][1].strip() or None,
+        "description": rows[6][1].strip() or None,
+        "as_of_date": parse_as_of_date(rows[1][1]),
+        "source_key": "status",
+        "source_sheet": sheet_name,
+        "source_hash": canonical_hash(raw),
+        "raw_rows": raw,
+        "blocks": [
+            {
+                "block_key": "label-" + canonical_hash(normalized_object_title(row[0])),
+                "label": row[0].strip() or None,
+                "value": row[1].strip() or None,
+                "position": position + 1,
+                "raw_row": row,
+            }
+            for position, row in enumerate(rows)
+            if row[0].strip() or row[1].strip()
+        ],
+    }
+
+
+def parse_mail_date(value: str, *, optional: bool = False) -> date | None:
+    value = value.strip()
+    if not value:
+        if optional:
+            return None
+        raise IngestError("mail_date_missing")
+    for pattern in ("%d.%m.%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(value, pattern).date()
+        except ValueError:
+            pass
+    raise IngestError("mail_invalid_date")
+
+
+def normalized_object_title(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
+def normalize_mail_records(
+    values: dict[str, list[list[str]]], objects: list[dict[str, Any]], sections: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    objects_by_title: dict[str, str] = {}
+    for item in objects:
+        key = normalized_object_title(item["title"])
+        if not key or key in objects_by_title:
+            raise IngestError("mail_object_title_ambiguous")
+        objects_by_title[key] = item["object_id"]
+
+    records: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for section in sections:
+        first_record = len(records)
+        for offset, row in enumerate(values[f"mail.{section['key']}"]):
+            if not any(cell.strip() for cell in row):
+                continue
+            direction, number, mail_date, sender, recipient, content, deadline, comment, object_title = row
+            direction = direction.strip().casefold()
+            if direction not in {"вх", "исх"}:
+                raise IngestError("mail_direction_invalid")
+            if not all((number.strip(), sender.strip(), recipient.strip(), content.strip(), object_title.strip())):
+                raise IngestError("mail_required_field_missing")
+            object_id = objects_by_title.get(normalized_object_title(object_title))
+            if object_id is None:
+                raise IngestError("mail_object_not_found")
+            mail_id = canonical_hash([object_id, direction, number.strip().casefold()])
+            if mail_id in seen_ids:
+                raise IngestError("mail_number_duplicate")
+            seen_ids.add(mail_id)
+            records.append(
+                {
+                    "mail_id": mail_id,
+                    "object_id": object_id,
+                    "direction": direction,
+                    "number": number.strip(),
+                    "mail_date": parse_mail_date(mail_date),
+                    "sender": sender.strip(),
+                    "recipient": recipient.strip(),
+                    "content": content.strip(),
+                    "control_deadline": parse_mail_date(deadline, optional=True),
+                    "status_comment": comment.strip() or None,
+                    "source_section": section["label"],
+                    "position": section["first_row"] + offset,
+                }
+            )
+        if len(records) - first_record < section["minimum_rows"]:
+            raise IngestError("mail_section_incomplete")
+    return records
+
+
+def load_source(
+    reader: SheetsReader,
+    layout: dict[str, Any],
+    specs: list[RangeSpec],
+) -> tuple[
+    dict[str, list[list[str]]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, datetime | None],
+]:
+    values = {spec.key: reader.read(spec) for spec in specs}
+    headers = [value.strip().casefold() for value in values["mail.headers"][0]]
+    if headers != EXPECTED_MAIL_HEADERS or values["mail.current_header"][0][0].strip().casefold() != "объект":
+        raise IngestError("mail_register_header_mismatch")
+    objects = []
+    for card in layout["objects"]:
+        item = normalize_card(card["id"], card["sheet"], values[f"status.{card['id']}"])
+        if len(item["blocks"]) < card["minimum_blocks"]:
+            raise IngestError("status_card_incomplete")
+        objects.append(item)
+    mail_records = normalize_mail_records(values, objects, layout["mail"]["sections"])
+    source_ids = {spec.source_key: spec.spreadsheet_id for spec in specs}
+    modified_times = {
+        source_key: reader.modified_at(spreadsheet_id)
+        for source_key, spreadsheet_id in source_ids.items()
+    }
+    return values, objects, mail_records, modified_times

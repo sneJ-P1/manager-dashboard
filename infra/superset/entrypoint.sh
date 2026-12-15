@@ -1,11 +1,20 @@
 #!/bin/sh
 set -eu
 
+require_bootstrap_password() {
+    case "$2" in
+        ""|replace-with-a-random-password)
+            printf '%s\n' "Set a generated password in $1 before creating the local account" >&2
+            exit 1
+            ;;
+    esac
+}
+
 superset db upgrade
 
 if [ "${SUPERSET_BOOTSTRAP_LOCAL_USERS:-true}" = true ] &&
     ! superset fab list-users 2>/dev/null | grep -Eq '^username:[[:space:]]*local-admin([[:space:]]|$)'; then
-    : "${SUPERSET_LOCAL_ADMIN_PASSWORD:?Set a local administrator password}"
+    require_bootstrap_password SUPERSET_LOCAL_ADMIN_PASSWORD "${SUPERSET_LOCAL_ADMIN_PASSWORD:-}"
     superset fab create-admin \
         --username local-admin \
         --firstname Local \
@@ -18,7 +27,7 @@ superset init
 
 if [ "${SUPERSET_BOOTSTRAP_LOCAL_USERS:-true}" = true ] &&
     ! superset fab list-users 2>/dev/null | grep -Eq '^username:[[:space:]]*manager-demo([[:space:]]|$)'; then
-    : "${SUPERSET_MANAGER_PASSWORD:?Set a local manager password}"
+    require_bootstrap_password SUPERSET_MANAGER_PASSWORD "${SUPERSET_MANAGER_PASSWORD:-}"
     superset fab create-user \
         --username manager-demo \
         --firstname Пилотный \

@@ -2,19 +2,23 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import date
-from email.message import EmailMessage
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from google.auth.exceptions import TransportError
 
-from app import IngestError, RangeSpec, SheetsReader, normalize_card, normalize_mail_records, pad_values, read_layout
-from report import ReportError, _reserve_delivery
+from sheets_source import (
+    IngestError,
+    RangeSpec,
+    SheetsReader,
+    normalize_card,
+    normalize_mail_records,
+    pad_values,
+    read_layout,
+)
 
 
-class ReliabilityTests(unittest.TestCase):
+class SheetsSourceTests(unittest.TestCase):
     def test_overlapping_source_ranges_are_rejected(self):
         layout = json.loads(Path(__file__).with_name("source-layout.json").read_text(encoding="utf-8"))
         layout["mail"]["sections"][1]["first_row"] = layout["mail"]["sections"][0]["last_row"]
@@ -31,7 +35,7 @@ class ReliabilityTests(unittest.TestCase):
         reader = SheetsReader.__new__(SheetsReader)
         reader.session = Mock()
         reader.session.get.side_effect = [TransportError("temporary network failure"), response]
-        with patch("app.time.sleep"):
+        with patch("sheets_source.time.sleep"):
             self.assertEqual(reader.read(RangeSpec("card", "status", "book", "'Лист'!A1", 1, 1)), [["Объект"]])
         self.assertEqual(reader.session.get.call_count, 2)
 
@@ -59,20 +63,3 @@ class ReliabilityTests(unittest.TestCase):
         left = normalize_card("one", "Лист", [*rows, first, second])["blocks"]
         right = normalize_card("one", "Лист", [*rows, second, first])["blocks"]
         self.assertEqual(left[-2]["block_key"], right[-1]["block_key"])
-
-    def test_duplicate_delivery_cannot_reserve_same_revision(self):
-        data = SimpleNamespace(report_week=date(2026, 12, 7), revision=2)
-        message = EmailMessage()
-        message["To"] = "recipient@example.org"
-        message["Message-ID"] = "<verification@example.org>"
-        with tempfile.TemporaryDirectory() as directory:
-            path = _reserve_delivery(Path(directory), data, message, "first")
-            self.assertTrue(path.is_file())
-            with self.assertRaisesRegex(ReportError, "smtp_delivery_already_reserved"):
-                _reserve_delivery(Path(directory), data, message, "repeat")
-            data.revision = 3
-            self.assertNotEqual(path, _reserve_delivery(Path(directory), data, message, "new"))
-
-
-if __name__ == "__main__":
-    unittest.main()

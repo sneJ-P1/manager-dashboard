@@ -11,8 +11,8 @@ def required(name: str) -> str:
 
 
 secret_key = required("SUPERSET_SECRET_KEY")
-if len(secret_key) < 32:
-    raise RuntimeError("SUPERSET_SECRET_KEY must contain at least 32 characters")
+if len(secret_key) < 32 or secret_key == "replace-with-a-random-secret-at-least-32-characters":
+    raise RuntimeError("Set a generated SUPERSET_SECRET_KEY of at least 32 characters")
 
 SECRET_KEY = secret_key
 APP_NAME = "Дашборд руководителя"
