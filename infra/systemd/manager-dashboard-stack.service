@@ -8,9 +8,9 @@ Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=%h/manager-dashboard
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/env podman-compose up -d postgres superset ingester
-ExecStop=/usr/bin/env podman-compose stop ingester superset postgres
-TimeoutStartSec=0
+ExecStart=/usr/bin/env podman-compose up -d --wait --wait-timeout 180 postgres superset nginx ingester
+ExecStop=/usr/bin/env podman-compose stop ingester nginx superset postgres
+TimeoutStartSec=240
 TimeoutStopSec=120
 
 [Install]

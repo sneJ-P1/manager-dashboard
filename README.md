@@ -13,7 +13,7 @@
 
 ## Архитектура
 
-Google Sheets API → Python-загрузчик → PostgreSQL → Apache Superset.
+Google Sheets API → Python-загрузчик → PostgreSQL → Apache Superset ← Nginx.
 
 Загрузчик проверяет заданные диапазоны Google Таблиц. Интервал опроса настраивается, значение по умолчанию — 5 минут. PostgreSQL хранит рабочую витрину, журнал проверок и недельные срезы. Superset показывает дашборды руководителя и администратора.
 
@@ -24,11 +24,11 @@ Google Sheets API → Python-загрузчик → PostgreSQL → Apache Supers
 - `ingest/app.py` принимает команды опроса, публикации, отката и отчёта.
 - `ingest/sheets_source.py` читает Google Таблицы и проверяет контракт источников. `polling.py` обновляет рабочие данные, `publication.py` работает с недельными срезами, а `pipeline_db.py` хранит общие настройки записи в PostgreSQL.
 - `ingest/report_data.py` читает опубликованные срезы, `report_pdf.py` формирует PDF, `report.py` сохраняет и отправляет отчёт.
-- `infra/` содержит конфигурацию Superset, миграции PostgreSQL, резервное копирование и шаблоны systemd.
+- `infra/` содержит конфигурацию Superset и Nginx, миграции PostgreSQL, резервное копирование и шаблоны systemd.
 
 ## Локальный запуск
 
-Нужны Podman с поддержкой Compose и доступ к Google Таблицам через сервисный аккаунт с правом Viewer.
+Нужны Podman с поддержкой Compose (для юнита systemd — `podman-compose` с флагами `up --wait` и `--wait-timeout`) и доступ к Google Таблицам через сервисный аккаунт с правом Viewer.
 
 1. Создайте файл конфигурации и задайте собственные пароли и ID таблиц:
 
@@ -41,7 +41,7 @@ Google Sheets API → Python-загрузчик → PostgreSQL → Apache Supers
 3. Соберите и запустите основные сервисы:
 
    ```sh
-   podman-compose up -d --build postgres superset ingester
+   podman-compose up -d --build postgres superset nginx ingester
    ```
 
 4. Создайте дашборды и датасеты:
@@ -50,7 +50,7 @@ Google Sheets API → Python-загрузчик → PostgreSQL → Apache Supers
    podman-compose --profile provision run --rm dashboard-provisioner
    ```
 
-Откройте `http://127.0.0.1:8088`. В `.env` задаются уникальные пароли локальных учётных записей и сгенерированный ключ Superset. Локальные настройки по умолчанию рассчитаны на HTTP с этого компьютера. Для сетевого доступа настройте HTTPS в целевом окружении.
+Откройте `http://127.0.0.1:8088`. В `.env` задаются уникальные пароли локальных учётных записей и сгенерированный ключ Superset. Nginx принимает HTTP только через `127.0.0.1` и разрешает имена `127.0.0.1` и `localhost`. Для проверки связки откройте `http://127.0.0.1:8088/health`. При смене `SUPERSET_PORT` используйте свой порт. Superset доступен Nginx и заданию настройки по отдельной веб-сети. Для корпоративного доступа нужна согласованная конфигурация HTTPS и доверенного прокси.
 
 При обновлении с сохранением тома PostgreSQL проверьте ранее созданные `local-admin` и `manager-demo`. Если учётная запись использует пароль из старого шаблона, смените его через управление пользователями Superset или отключите учётную запись до открытия сетевого доступа. Изменение пароля в `.env` применяется только при создании учётной записи.
 

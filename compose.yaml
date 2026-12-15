@@ -16,6 +16,9 @@ services:
       - postgres_data:/var/lib/postgresql/data
       - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro,Z
       - ./infra/postgres/migrations:/migrations:ro,Z
+    networks:
+      - default
+      - superset_database
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
       interval: 5s
@@ -50,9 +53,10 @@ services:
       SUPERSET_ROW_LIMIT: ${SUPERSET_ROW_LIMIT:-10000}
     volumes:
       - ./infra/superset/superset_config.py:/app/pythonpath/superset_config.py:ro,Z
-    ports:
-      - "127.0.0.1:${SUPERSET_PORT:-8088}:8088"
-    command: ["gunicorn", "--bind", "0.0.0.0:8088", "--workers", "2", "--timeout", "120", "superset.app:create_app()"]
+    networks:
+      - superset_web
+      - superset_database
+    command: ["gunicorn", "--bind", "0.0.0.0:8088", "--forwarded-allow-ips=", "--workers", "2", "--timeout", "120", "superset.app:create_app()"]
     healthcheck:
       test:
         - CMD
@@ -65,10 +69,41 @@ services:
       start_period: 60s
     restart: unless-stopped
 
+  nginx:
+    image: ghcr.io/nginx/nginx-unprivileged:1.30.8-alpine@sha256:6d0c064fead7c19190cfaefb10a39281936be40cf2420da36596c74b4ebd82fd
+    depends_on:
+      superset:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${SUPERSET_PORT:-8088}:8080"
+    networks:
+      - superset_web
+    environment:
+      NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1"
+      NGINX_ENVSUBST_OUTPUT_DIR: /tmp
+    volumes:
+      - ./infra/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro,Z
+      - ./infra/nginx/superset-resolver.conf.template:/etc/nginx/templates/superset-resolver.conf.template:ro,Z
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
   dashboard-provisioner:
     image: localhost/manager-dashboard_superset:latest
     profiles:
       - provision
+    networks:
+      - superset_web
     entrypoint: ["python", "/app/pythonpath/provision_dashboard.py"]
     depends_on:
       superset:
@@ -186,6 +221,12 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: "no"
+
+networks:
+  default: {}
+  superset_web: {}
+  superset_database:
+    internal: true
 
 volumes:
   postgres_data:

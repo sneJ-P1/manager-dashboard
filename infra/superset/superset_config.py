@@ -22,6 +22,7 @@ LANGUAGES = {
     "en": {"flag": "us", "name": "English"},
 }
 FEATURE_FLAGS = {"DASHBOARD_RBAC": True}
+ENABLE_PROXY_FIX = False
 THEME_DEFAULT = {"token": {"colorPrimary": "#176B72"}}
 THEME_DARK = None
 SQLALCHEMY_DATABASE_URI = URL.create(
