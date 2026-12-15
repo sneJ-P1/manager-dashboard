@@ -1,13 +1,15 @@
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import date
 from email.message import EmailMessage
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from report import ReportError, _build_email, _reserve_delivery
+from report import ReportError, _build_email, _reserve_delivery, _smtp_settings, check_report_readiness
 
 
 class ReportDeliveryTests(unittest.TestCase):
@@ -62,3 +64,92 @@ class ReportDeliveryTests(unittest.TestCase):
                 _reserve_delivery(Path(directory), data, message, "repeat")
             data.revision = 3
             self.assertNotEqual(path, _reserve_delivery(Path(directory), data, message, "new"))
+
+    def test_smtp_settings_require_tls_and_accept_valid_starttls(self):
+        settings = {
+            "SMTP_HOST": "relay.example.org",
+            "SMTP_PORT": "587",
+            "SMTP_USERNAME": "dashboard",
+            "SMTP_PASSWORD": "temporary-test-password",
+            "SMTP_STARTTLS": "true",
+            "SMTP_USE_SSL": "false",
+        }
+        with patch.dict(os.environ, settings, clear=True):
+            actual = _smtp_settings()
+        self.assertEqual(actual["host"], "relay.example.org")
+        self.assertEqual(actual["port"], 587)
+        self.assertTrue(actual["username"])
+        self.assertFalse(actual["use_ssl"])
+
+    def test_smtp_settings_reject_conflicting_tls_modes(self):
+        settings = {
+            "SMTP_HOST": "relay.example.org",
+            "SMTP_STARTTLS": "true",
+            "SMTP_USE_SSL": "true",
+        }
+        with patch.dict(os.environ, settings, clear=True):
+            with self.assertRaisesRegex(ReportError, "smtp_tls_options_conflict"):
+                _smtp_settings()
+
+    def test_preflight_validates_without_opening_smtp_connection(self):
+        settings = {
+            "REPORT_DELIVERY_MODE": "smtp",
+            "REPORT_RECIPIENT": "manager@example.org",
+            "REPORT_SENDER": "reports@example.org",
+            "SMTP_HOST": "relay.example.org",
+            "SMTP_PORT": "587",
+            "SMTP_STARTTLS": "true",
+            "SMTP_USE_SSL": "false",
+            "REPORT_OUTPUT_DIR": "/tmp/report-preflight-test",
+        }
+        readiness = {
+            "sources_fresh": True,
+            "snapshot_published": True,
+            "object_count": 2,
+            "revision": 4,
+            "Изменились после публикации": 0,
+        }
+        with patch.dict(os.environ, settings, clear=True), \
+             patch("report.load_report_readiness", return_value=readiness), \
+             patch("report._append_log"), patch("report._append_db_log"), \
+             patch("report._smtp_send") as smtp_send, redirect_stdout(StringIO()):
+            result = check_report_readiness()
+        self.assertEqual(result, 0)
+        smtp_send.assert_not_called()
+
+    def test_preflight_fails_when_sources_are_stale(self):
+        settings = {
+            "REPORT_DELIVERY_MODE": "simulated",
+            "REPORT_OUTPUT_DIR": "/tmp/report-preflight-test",
+        }
+        readiness = {
+            "sources_fresh": False,
+            "snapshot_published": True,
+            "object_count": 2,
+            "revision": 4,
+            "Изменились после публикации": 0,
+        }
+        with patch.dict(os.environ, settings, clear=True), \
+             patch("report.load_report_readiness", return_value=readiness), \
+             patch("report._append_log"), patch("report._append_db_log") as append_db, \
+             redirect_stdout(StringIO()):
+            result = check_report_readiness()
+        self.assertEqual(result, 1)
+        self.assertEqual(append_db.call_args.args[0]["status"], "failed")
+        self.assertEqual(append_db.call_args.args[0]["error_code"], "report_sources_not_fresh")
+
+    def test_preflight_records_unexpected_errors_with_a_safe_code(self):
+        settings = {
+            "REPORT_DELIVERY_MODE": "simulated",
+            "REPORT_OUTPUT_DIR": "/tmp/report-preflight-test",
+        }
+        with patch.dict(os.environ, settings, clear=True), \
+             patch("report.load_report_readiness", side_effect=KeyError("private value")), \
+             patch("report._append_log"), patch("report._append_db_log") as append_db, \
+             redirect_stdout(StringIO()):
+            result = check_report_readiness()
+        self.assertEqual(result, 1)
+        record = append_db.call_args.args[0]
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error_code"], "keyerror")
+        self.assertNotIn("private value", str(record))

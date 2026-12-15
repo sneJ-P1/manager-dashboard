@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main, codex/repository-cleanup]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r ingest/requirements.txt
+      - run: python -m unittest discover -s ingest -p 'test_*.py'
+      - run: python -m py_compile ingest/*.py
+
+  compose-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r ingest/requirements.txt
+      - name: Create ephemeral Compose settings
+        run: |
+          python - <<'PY'
+          import secrets
+
+          values = {
+              "POSTGRES_BOOTSTRAP_PASSWORD": secrets.token_urlsafe(24),
+              "SUPERSET_DB_PASSWORD": secrets.token_urlsafe(24),
+              "DASHBOARD_DB_PASSWORD": secrets.token_urlsafe(24),
+              "DASHBOARD_INGEST_PASSWORD": secrets.token_urlsafe(24),
+              "DASHBOARD_READER_PASSWORD": secrets.token_urlsafe(24),
+              "DASHBOARD_REPORT_PASSWORD": secrets.token_urlsafe(24),
+              "SUPERSET_SECRET_KEY": secrets.token_urlsafe(48),
+              "SUPERSET_LOCAL_ADMIN_PASSWORD": secrets.token_urlsafe(24),
+              "SUPERSET_MANAGER_PASSWORD": secrets.token_urlsafe(24),
+              "SUPERSET_OPERATOR_PASSWORD": secrets.token_urlsafe(24),
+              "SUPERSET_BOOTSTRAP_LOCAL_USERS": "true",
+              "SUPERSET_PORT": "18088",
+              "SUPERSET_PROVISION_USERNAME": "local-admin",
+              "SUPERSET_PROVISION_PASSWORD": "",
+              "STATUS_SPREADSHEET_ID": "ci-status-sheet",
+              "MAIL_REGISTER_SPREADSHEET_ID": "ci-mail-sheet",
+              "BACKUP_STORAGE_PATH": "/tmp/manager-dashboard-ci-backups",
+              "REPORT_DELIVERY_MODE": "simulated",
+              "REPORT_OUTPUT_PATH": "/tmp/manager-dashboard-ci-reports",
+          }
+          values["SUPERSET_PROVISION_PASSWORD"] = values["SUPERSET_LOCAL_ADMIN_PASSWORD"]
+          with open(".ci.env", "w", encoding="utf-8") as env_file:
+              for key, value in values.items():
+                  env_file.write(f"{key}={value}\n")
+          PY
+      - name: Validate Compose configuration
+        run: >-
+          docker compose --project-name manager-dashboard-ci --env-file .ci.env
+          -f compose.yaml -f tests/ci/compose.yaml config --quiet
+      - name: Build and start clean Compose installation
+        run: >-
+          docker compose --project-name manager-dashboard-ci --env-file .ci.env
+          -f compose.yaml -f tests/ci/compose.yaml
+          up --detach --build --wait --wait-timeout 600 postgres superset nginx
+      - name: Check clean install, upgrade, and database grants
+        run: >-
+          docker compose --project-name manager-dashboard-ci --env-file .ci.env
+          -f compose.yaml -f tests/ci/compose.yaml
+          exec -T postgres sh /ci/check_postgres.sh
+      - name: Provision dashboards and check Superset role access
+        run: |
+          docker compose --project-name manager-dashboard-ci --env-file .ci.env \
+            -f compose.yaml -f tests/ci/compose.yaml \
+            --profile provision run --rm dashboard-provisioner
+          docker compose --project-name manager-dashboard-ci --env-file .ci.env \
+            -f compose.yaml -f tests/ci/compose.yaml \
+            exec -T superset python /ci/check_superset_roles.py
+      - name: Send a message through the test SMTP server
+        run: python tests/ci/check_smtp.py
+      - name: Show Compose logs on failure
+        if: failure()
+        run: >-
+          docker compose --project-name manager-dashboard-ci --env-file .ci.env
+          -f compose.yaml -f tests/ci/compose.yaml logs --no-color
+      - name: Remove isolated Compose stack
+        if: always()
+        run: >-
+          docker compose --project-name manager-dashboard-ci --env-file .ci.env
+          -f compose.yaml -f tests/ci/compose.yaml down --volumes --remove-orphans

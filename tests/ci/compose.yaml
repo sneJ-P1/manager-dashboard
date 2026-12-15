@@ -1,0 +1,18 @@
+services:
+  postgres:
+    volumes:
+      - ./tests/ci/check_postgres.sh:/ci/check_postgres.sh:ro,Z
+
+  superset:
+    image: localhost/manager-dashboard-ci_superset:latest
+    volumes:
+      - ./tests/ci/check_superset_roles.py:/ci/check_superset_roles.py:ro,Z
+
+  dashboard-provisioner:
+    image: localhost/manager-dashboard-ci_superset:latest
+
+  ingester:
+    image: localhost/manager-dashboard-ci_ingester:latest
+
+  weekly-report:
+    image: localhost/manager-dashboard-ci_ingester:latest

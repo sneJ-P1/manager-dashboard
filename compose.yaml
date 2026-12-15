@@ -83,6 +83,7 @@ services:
       NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1"
       NGINX_ENVSUBST_OUTPUT_DIR: /tmp
     volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro,Z
       - ./infra/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro,Z
       - ./infra/nginx/superset-resolver.conf.template:/etc/nginx/templates/superset-resolver.conf.template:ro,Z
     read_only: true

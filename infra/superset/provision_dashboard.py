@@ -63,6 +63,67 @@ class SupersetAPI:
                 time.sleep(2)
 
 
+def list_api_items(api: SupersetAPI, path: str) -> list[dict[str, Any]]:
+    items = []
+    page = 0
+    while True:
+        response = api.request(
+            "GET", path, params={"q": f"(page:{page},page_size:100)"}
+        )
+        batch = response.get("result", [])
+        items.extend(batch)
+        count = response.get("count")
+        if not batch or (count is not None and len(items) >= count):
+            return items
+        page += 1
+
+
+def grant_operator_log_dataset_access(api: SupersetAPI, dataset_ids: dict[str, int]) -> None:
+    roles = list_api_items(api, "/api/v1/security/roles/")
+    role = next((item for item in roles if item.get("name") == "DashboardOperator"), None)
+    if role is None:
+        raise RuntimeError("operator_role_missing")
+
+    resources = list_api_items(api, "/api/v1/security/permissions-resources/")
+
+    required = []
+    for table_name in (
+        "v_report_readiness", "v_report_operation_log", "v_source_health", "v_ingest_log"
+    ):
+        dataset_id = dataset_ids[table_name]
+        dataset = api.request("GET", f"/api/v1/dataset/{dataset_id}").get("result", {})
+        database_name = dataset.get("database", {}).get("database_name")
+        view_menu_name = f"[{database_name}].[{table_name}](id:{dataset_id})"
+        permission = next(
+            (
+                item for item in resources
+                if item.get("permission", {}).get("name") == "datasource_access"
+                and item.get("view_menu", {}).get("name") == view_menu_name
+            ),
+            None,
+        )
+        if permission is None:
+            raise RuntimeError(f"operator_dataset_permission_missing_{table_name}")
+        required.append(permission)
+
+    current = api.request(
+        "GET", f"/api/v1/security/roles/{role['id']}/permissions/"
+    ).get("result", [])
+    current_names = {
+        (item.get("permission_name"), item.get("view_menu_name")) for item in current
+    }
+    missing_ids = [
+        item["id"] for item in required
+        if (item["permission"]["name"], item["view_menu"]["name"]) not in current_names
+    ]
+    if missing_ids:
+        api.request(
+            "POST",
+            f"/api/v1/security/roles/{role['id']}/permissions",
+            json={"permission_view_menu_ids": missing_ids},
+        )
+
+
 def table_chart_params(
     dataset_id: int,
     columns: list[str],
@@ -215,6 +276,10 @@ def main() -> None:
         ("v_source_health", ["source_key", "last_checked_at", "last_change_observed_at", "is_stale", "problem_link_html", "source_modified_at"]),
         ("v_ingest_log", ["run_id", "started_at", "completed_at", "status", "range_count", "object_count",
                           "error_code", "run_type", "requested_week", "publication_revision", "rollback_reason", "started_on"]),
+        ("v_report_readiness", ["Отчётная неделя", "Свежих источников", "Устаревших источников", "Изменились после публикации", "Срез опубликован",
+                                 "Данные на дату", "Ревизия", "Объектов", "Состояние"]),
+        ("v_report_operation_log", ["run_id", "operation", "status", "started_at", "completed_at", "report_week",
+                                     "revision", "error_code", "smtp_attempted", "smtp_accepted", "message_id", "started_on"]),
         ("v_published_weeks", ["report_week", "as_of_date", "revision", "published_at", "object_count"]),
         ("v_object_by_week", ["report_week", "snapshot_as_of_date", "revision", "title", "topic_status", "short_status", "as_of_date"]),
         ("v_status_block_by_week", ["report_week", "snapshot_as_of_date", "revision", "title", "label", "value", "position"]),
@@ -267,7 +332,7 @@ def main() -> None:
             ],
         ),
     ]
-    datasets = api.request("GET", "/api/v1/dataset/").get("result", [])
+    datasets = list_api_items(api, "/api/v1/dataset/")
     dataset_ids: dict[str, int] = {}
     for table_name, required_columns in dataset_specs:
         dataset = next(
@@ -298,6 +363,8 @@ def main() -> None:
         if not set(required_columns).issubset(actual_columns):
             raise RuntimeError(f"dataset_columns_mismatch_{table_name}")
         dataset_ids[table_name] = dataset_id
+
+    grant_operator_log_dataset_access(api, dataset_ids)
 
     status_formatting = [
         {
@@ -353,7 +420,7 @@ def main() -> None:
             {"allow_render_html": True, "include_search": False, "page_length": 5},
         ),
     ]
-    charts = api.request("GET", "/api/v1/chart/").get("result", [])
+    charts = list_api_items(api, "/api/v1/chart/")
     chart_ids: list[int] = []
     legacy_chart_names = {
         "Объекты, требующие внимания": ["Проекты, которым нужно внимание", "Требуют внимания"],
@@ -441,7 +508,7 @@ def main() -> None:
         "published": True,
         "roles": [manager_role_id],
     }
-    dashboards = api.request("GET", "/api/v1/dashboard/").get("result", [])
+    dashboards = list_api_items(api, "/api/v1/dashboard/")
     dashboard = next(
         (item for item in dashboards if item.get("slug") == dashboard_payload["slug"]), None
     )
@@ -460,7 +527,7 @@ def main() -> None:
             f"/api/v1/chart/{chart_id}",
             json={"dashboards": [int(dashboard_id)]},
         )
-    for chart in api.request("GET", "/api/v1/chart/").get("result", []):
+    for chart in list_api_items(api, "/api/v1/chart/"):
         chart_id = int(chart["id"])
         linked_dashboard_ids = {
             int(item["id"]) for item in chart.get("dashboards", []) if item.get("id") is not None
@@ -495,7 +562,7 @@ def main() -> None:
             {},
         ),
     ]
-    charts = api.request("GET", "/api/v1/chart/").get("result", [])
+    charts = list_api_items(api, "/api/v1/chart/")
     history_chart_ids: list[int] = []
     history_legacy_chart_names = {
         "Отчёты за прошлые недели": ["Доступные недели"],
@@ -602,7 +669,7 @@ def main() -> None:
         "published": True,
         "roles": [manager_role_id],
     }
-    dashboards = api.request("GET", "/api/v1/dashboard/").get("result", [])
+    dashboards = list_api_items(api, "/api/v1/dashboard/")
     history_dashboard = next(
         (item for item in dashboards if item.get("slug") == history_payload["slug"]), None
     )
@@ -655,7 +722,7 @@ def main() -> None:
             {"page_length": 10},
         ),
     ]
-    charts = api.request("GET", "/api/v1/chart/").get("result", [])
+    charts = list_api_items(api, "/api/v1/chart/")
     detail_chart_ids: list[int] = []
     for name, table_name, columns, description, chart_options in detail_chart_specs:
         chart = next((item for item in charts if item.get("slice_name") == name), None)
@@ -755,7 +822,7 @@ def main() -> None:
         "published": True,
         "roles": [manager_role_id],
     }
-    dashboards = api.request("GET", "/api/v1/dashboard/").get("result", [])
+    dashboards = list_api_items(api, "/api/v1/dashboard/")
     detail_dashboard = next(
         (item for item in dashboards if item.get("slug") == detail_payload["slug"]), None
     )
@@ -777,7 +844,7 @@ def main() -> None:
 
     update_chart_name = "История проверок таблиц"
     update_chart_columns = dataset_specs[9][1]
-    charts = api.request("GET", "/api/v1/chart/").get("result", [])
+    charts = list_api_items(api, "/api/v1/chart/")
     update_chart = next(
         (item for item in charts if item.get("slice_name") == update_chart_name),
         None,
@@ -821,7 +888,7 @@ def main() -> None:
         "published": True,
         "roles": [manager_role_id],
     }
-    dashboards = api.request("GET", "/api/v1/dashboard/").get("result", [])
+    dashboards = list_api_items(api, "/api/v1/dashboard/")
     update_dashboard = next(
         (item for item in dashboards if item.get("slug") == update_dashboard_payload["slug"]),
         None,
@@ -848,7 +915,7 @@ def main() -> None:
     log_chart_name = "Журнал проблем загрузки"
     health_chart_name = "Свежесть источников"
     health_columns = dataset_specs[2][1]
-    charts = api.request("GET", "/api/v1/chart/").get("result", [])
+    charts = list_api_items(api, "/api/v1/chart/")
     health_chart = next(
         (item for item in charts if item.get("slice_name") == health_chart_name),
         None,
@@ -887,7 +954,7 @@ def main() -> None:
         "object_count",
         "error_code",
     ]
-    charts = api.request("GET", "/api/v1/chart/").get("result", [])
+    charts = list_api_items(api, "/api/v1/chart/")
     log_chart = next((item for item in charts if item.get("slice_name") == log_chart_name), None)
     log_chart_payload = {
         "slice_name": log_chart_name,
@@ -910,6 +977,57 @@ def main() -> None:
     else:
         log_chart_id = int(log_chart["id"])
         api.request("PUT", f"/api/v1/chart/{log_chart_id}", json=log_chart_payload)
+
+    report_readiness_name = "Готовность отчёта"
+    charts = list_api_items(api, "/api/v1/chart/")
+    report_readiness_chart = next(
+        (item for item in charts if item.get("slice_name") == report_readiness_name), None
+    )
+    report_readiness_payload = {
+        "slice_name": report_readiness_name,
+        "description": "Свежесть источников и публикация среза за текущую неделю.",
+        "viz_type": "table",
+        "datasource_id": dataset_ids["v_report_readiness"],
+        "datasource_type": "table",
+        "params": table_chart_params(
+            dataset_ids["v_report_readiness"],
+            ["Отчётная неделя", "Свежих источников", "Устаревших источников", "Изменились после публикации", "Срез опубликован",
+             "Данные на дату", "Ревизия", "Объектов", "Состояние"],
+        ),
+        "query_context_generation": True,
+    }
+    if report_readiness_chart is None:
+        created = api.request("POST", "/api/v1/chart/", json=report_readiness_payload)
+        report_readiness_chart_id = int(created["id"])
+    else:
+        report_readiness_chart_id = int(report_readiness_chart["id"])
+        api.request("PUT", f"/api/v1/chart/{report_readiness_chart_id}", json=report_readiness_payload)
+
+    report_log_name = "История отчётной почты"
+    charts = list_api_items(api, "/api/v1/chart/")
+    report_log_chart = next((item for item in charts if item.get("slice_name") == report_log_name), None)
+    report_log_columns = [
+        "run_id", "operation", "status", "started_at", "completed_at", "report_week",
+        "revision", "error_code", "smtp_attempted", "smtp_accepted", "message_id",
+    ]
+    report_log_payload = {
+        "slice_name": report_log_name,
+        "description": "Результаты предварительных проверок и попыток отправки PDF-отчётов.",
+        "viz_type": "table",
+        "datasource_id": dataset_ids["v_report_operation_log"],
+        "datasource_type": "table",
+        "params": table_chart_params(
+            dataset_ids["v_report_operation_log"], report_log_columns,
+            include_search=True, server_pagination=True, page_length=20,
+        ),
+        "query_context_generation": True,
+    }
+    if report_log_chart is None:
+        created = api.request("POST", "/api/v1/chart/", json=report_log_payload)
+        report_log_chart_id = int(created["id"])
+    else:
+        report_log_chart_id = int(report_log_chart["id"])
+        api.request("PUT", f"/api/v1/chart/{report_log_chart_id}", json=report_log_payload)
 
     log_filters = []
     for filter_id, name, column in (
@@ -947,7 +1065,8 @@ def main() -> None:
         "dashboard_title": "Журнал загрузки",
         "slug": "portfolio-logs",
         "position_json": dashboard_layout(
-            [health_chart_id, log_chart_id], columns_per_row=1
+            [report_readiness_chart_id, health_chart_id, log_chart_id, report_log_chart_id],
+            columns_per_row=1,
         ),
         "json_metadata": json.dumps(
             {
@@ -960,7 +1079,7 @@ def main() -> None:
         "published": True,
         "roles": [int(operator_role["id"])],
     }
-    dashboards = api.request("GET", "/api/v1/dashboard/").get("result", [])
+    dashboards = list_api_items(api, "/api/v1/dashboard/")
     log_dashboard = next(
         (item for item in dashboards if item.get("slug") == log_dashboard_payload["slug"]), None
     )
@@ -973,7 +1092,7 @@ def main() -> None:
     log_dashboard_id = log_dashboard.get("id") or log_dashboard.get("result", {}).get("id")
     if log_dashboard_id is None:
         raise RuntimeError("log_dashboard_id_missing")
-    for chart_id in (health_chart_id, log_chart_id):
+    for chart_id in (report_readiness_chart_id, health_chart_id, log_chart_id, report_log_chart_id):
         api.request(
             "PUT",
             f"/api/v1/chart/{chart_id}",
@@ -983,7 +1102,7 @@ def main() -> None:
         f"dashboards_ready current={dashboard_id} history={history_dashboard_id} "
         f"updates={update_dashboard_id} logs={log_dashboard_id} "
         f"datasets={len(dataset_ids)} "
-        f"charts={len(chart_ids) + len(history_chart_ids) + 3}"
+        f"charts={len(chart_ids) + len(history_chart_ids) + 5}"
     )
 
 

@@ -28,7 +28,7 @@ class ReportData:
     previous_blocks: dict[str, list[dict[str, Any]]]
 
 
-def _db_connect() -> psycopg2.extensions.connection:
+def db_connect() -> psycopg2.extensions.connection:
     password = os.environ.get("DASHBOARD_DB_PASSWORD", "").strip()
     if not password:
         raise ReportError("report_database_config_missing")
@@ -82,7 +82,7 @@ def _rows_for_week(
 
 
 def load_report_data(report_week: date | None) -> ReportData:
-    conn = _db_connect()
+    conn = db_connect()
     try:
         conn.set_session(isolation_level="REPEATABLE READ", readonly=True)
         with conn.cursor() as cursor:
@@ -139,5 +139,21 @@ def load_report_data(report_week: date | None) -> ReportData:
         raise
     except psycopg2.Error as exc:
         raise ReportError("report_snapshot_query_failed") from exc
+    finally:
+        conn.close()
+
+
+def load_report_readiness() -> dict[str, Any]:
+    conn = db_connect()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute('SELECT * FROM v_report_readiness')
+            columns = [item.name for item in cursor.description]
+            result = cursor.fetchone()
+            if result is None:
+                raise ReportError("report_readiness_unavailable")
+            return dict(zip(columns, result))
+    except psycopg2.Error as exc:
+        raise ReportError("report_readiness_unavailable") from exc
     finally:
         conn.close()

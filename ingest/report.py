@@ -16,7 +16,7 @@ from email.utils import format_datetime, make_msgid
 from pathlib import Path
 from typing import Any
 
-from report_data import ReportData, ReportError, load_report_data
+from report_data import ReportData, ReportError, db_connect, load_report_data, load_report_readiness
 from report_pdf import TZ, build_pdf, format_msk
 
 
@@ -93,42 +93,27 @@ def _build_email(data: ReportData, pdf_path: Path, simulated: bool, filename: st
 
 
 def _smtp_send(message: EmailMessage) -> None:
-    host = os.environ.get("SMTP_HOST", "").strip()
-    if not host:
-        raise ReportError("smtp_host_not_configured")
-    try:
-        port = int(os.environ.get("SMTP_PORT", "587"))
-        timeout = int(os.environ.get("SMTP_TIMEOUT_SECONDS", "20"))
-    except ValueError as exc:
-        raise ReportError("smtp_config_invalid") from exc
-    username = os.environ.get("SMTP_USERNAME", "").strip()
-    password = os.environ.get("SMTP_PASSWORD", "")
-    if bool(username) != bool(password):
-        raise ReportError("smtp_auth_incomplete")
-    use_ssl = os.environ.get("SMTP_USE_SSL", "false").casefold() == "true"
-    starttls = os.environ.get("SMTP_STARTTLS", "true").casefold() == "true"
-    if use_ssl and starttls:
-        raise ReportError("smtp_tls_options_conflict")
-    if not use_ssl and not starttls:
-        raise ReportError("smtp_tls_required")
+    settings = _smtp_settings()
     context = ssl.create_default_context()
     send_started = False
     try:
-        if use_ssl:
-            with smtplib.SMTP_SSL(host, port, timeout=timeout, context=context) as server:
-                if username:
-                    server.login(username, password)
+        if settings["use_ssl"]:
+            with smtplib.SMTP_SSL(
+                settings["host"], settings["port"], timeout=settings["timeout"], context=context
+            ) as server:
+                if settings["username"]:
+                    server.login(settings["username"], settings["password"])
                 send_started = True
                 refused = server.send_message(message)
                 if refused:
                     raise ReportError("smtp_recipient_refused")
         else:
-            with smtplib.SMTP(host, port, timeout=timeout) as server:
+            with smtplib.SMTP(settings["host"], settings["port"], timeout=settings["timeout"]) as server:
                 server.ehlo()
                 server.starttls(context=context)
                 server.ehlo()
-                if username:
-                    server.login(username, password)
+                if settings["username"]:
+                    server.login(settings["username"], settings["password"])
                 send_started = True
                 refused = server.send_message(message)
                 if refused:
@@ -141,6 +126,37 @@ def _smtp_send(message: EmailMessage) -> None:
         raise ReportError("smtp_sender_refused") from exc
     except (smtplib.SMTPException, OSError, TimeoutError) as exc:
         raise ReportError("smtp_delivery_failed", delivery_uncertain=send_started) from exc
+
+
+def _smtp_settings() -> dict[str, Any]:
+    host = os.environ.get("SMTP_HOST", "").strip()
+    if not host:
+        raise ReportError("smtp_host_not_configured")
+    try:
+        port = int(os.environ.get("SMTP_PORT", "587"))
+        timeout = int(os.environ.get("SMTP_TIMEOUT_SECONDS", "20"))
+    except ValueError as exc:
+        raise ReportError("smtp_config_invalid") from exc
+    if not 1 <= port <= 65535 or timeout < 1:
+        raise ReportError("smtp_config_invalid")
+    username = os.environ.get("SMTP_USERNAME", "").strip()
+    password = os.environ.get("SMTP_PASSWORD", "")
+    if bool(username) != bool(password):
+        raise ReportError("smtp_auth_incomplete")
+    use_ssl = os.environ.get("SMTP_USE_SSL", "false").casefold() == "true"
+    starttls = os.environ.get("SMTP_STARTTLS", "true").casefold() == "true"
+    if use_ssl and starttls:
+        raise ReportError("smtp_tls_options_conflict")
+    if not use_ssl and not starttls:
+        raise ReportError("smtp_tls_required")
+    return {
+        "host": host,
+        "port": port,
+        "timeout": timeout,
+        "username": username,
+        "password": password,
+        "use_ssl": use_ssl,
+    }
 
 
 def _write_private(path: Path, content: bytes) -> None:
@@ -167,6 +183,116 @@ def _append_log(root: Path, record: dict[str, Any]) -> None:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
     finally:
         os.chmod(log_path, 0o600)
+
+
+def _append_db_log(record: dict[str, Any]) -> None:
+    connection = db_connect()
+    try:
+        with connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO report_operation_run (
+                        run_id, operation, status, started_at, completed_at,
+                        report_week, revision, error_code, smtp_attempted,
+                        smtp_accepted, message_id
+                    ) VALUES (
+                        %(run_id)s, %(operation)s, %(status)s, %(started_at)s,
+                        %(completed_at)s, %(report_week)s, %(revision)s,
+                        %(error_code)s, %(smtp_attempted)s, %(smtp_accepted)s,
+                        %(message_id)s
+                    )
+                    """,
+                    {
+                        name: record.get(name)
+                        for name in (
+                            "run_id", "operation", "status", "started_at", "completed_at",
+                            "report_week", "revision", "error_code", "smtp_attempted",
+                            "smtp_accepted", "message_id",
+                        )
+                    },
+                )
+    finally:
+        connection.close()
+
+
+def _record_operation(root: Path, record: dict[str, Any]) -> None:
+    try:
+        _append_log(root, record)
+    except OSError as exc:
+        LOG.error("report_jsonl_log_write_failed run_id=%s error_code=%s", record["run_id"], type(exc).__name__.casefold())
+    try:
+        _append_db_log(record)
+    except Exception as exc:
+        LOG.error("report_database_log_write_failed run_id=%s error_code=%s", record["run_id"], type(exc).__name__.casefold())
+
+
+def check_report_readiness() -> int:
+    run_id = str(uuid.uuid4())
+    started_at = datetime.now(TZ)
+    output_root = Path(os.environ.get("REPORT_OUTPUT_DIR", "./output")).expanduser()
+    report_week = datetime.now(TZ).date()
+    report_week -= timedelta(days=report_week.weekday())
+    mode = os.environ.get("REPORT_DELIVERY_MODE", "simulated").strip().casefold()
+    error_code = None
+    readiness = None
+    revision = None
+    status = "failed"
+    return_code = 1
+    try:
+        if mode not in {"simulated", "smtp"}:
+            raise ReportError("report_delivery_mode_invalid")
+        _summary_fields()
+        _configured_address(
+            "REPORT_RECIPIENT", simulated=mode == "simulated", demo_address="recipient@example.invalid"
+        )
+        _configured_address(
+            "REPORT_SENDER", simulated=mode == "simulated", demo_address="manager-dashboard@example.invalid"
+        )
+        if mode == "smtp":
+            _smtp_settings()
+        readiness = load_report_readiness()
+        if not readiness["sources_fresh"]:
+            raise ReportError("report_sources_not_fresh")
+        if readiness["Изменились после публикации"] > 0:
+            raise ReportError("report_data_changed_since_publication")
+        if not readiness["snapshot_published"] or not readiness["object_count"]:
+            raise ReportError("report_week_not_ready")
+        revision = readiness["revision"]
+        status = "simulated" if mode == "simulated" else "ready"
+        print(f"report_preflight status={status} week={report_week} revision={revision}")
+        return_code = 0
+    except ReportError as exc:
+        error_code = exc.code
+        status = "failed"
+        revision = readiness.get("revision") if readiness else None
+        print(f"report_preflight status=failed week={report_week} error_code={error_code}")
+        return_code = 1
+    except Exception as exc:
+        error_code = type(exc).__name__.casefold()
+        status = "failed"
+        revision = readiness.get("revision") if readiness else None
+        print(f"report_preflight status=failed week={report_week} error_code={error_code}")
+        return_code = 1
+    finally:
+        completed_at = datetime.now(TZ)
+        record = {
+            "timestamp": completed_at.isoformat(),
+            "run_id": run_id,
+            "operation": "report_preflight",
+            "started_at": started_at.isoformat(),
+            "completed_at": completed_at.isoformat(),
+            "report_week": report_week.isoformat(),
+            "revision": revision,
+            "status": status,
+            "error_code": error_code,
+            "smtp_attempted": False,
+            "smtp_accepted": False,
+            "delivery_confirmed": False,
+            "message_id": None,
+        }
+        _record_operation(output_root, record)
+    return return_code
 
 
 def _reserve_delivery(root: Path, data: ReportData, message: EmailMessage, run_id: str) -> Path:
@@ -206,6 +332,8 @@ def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
         mode = "simulated" if sample else os.environ.get("REPORT_DELIVERY_MODE", "simulated").strip().casefold()
         if mode not in {"simulated", "smtp"}:
             raise ReportError("report_delivery_mode_invalid")
+        if mode == "smtp":
+            _smtp_settings()
         summary_fields = _summary_fields()
         if sample:
             report_week = None
@@ -259,6 +387,7 @@ def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
             "recipient": message["To"],
             "message_id": message["Message-ID"],
             "status": status,
+            "error_code": None,
             "smtp_attempted": smtp_attempted,
             "smtp_accepted": status == "accepted_by_relay",
             "delivery_confirmed": False,
@@ -275,6 +404,14 @@ def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
                 "report_delivery_log_write_failed run_id=%s error_code=%s",
                 run_id, type(exc).__name__.casefold(),
             )
+        try:
+            _append_db_log(record)
+        except Exception as exc:
+            log_persisted = False
+            LOG.error(
+                "report_database_log_write_failed run_id=%s error_code=%s",
+                run_id, type(exc).__name__.casefold(),
+            )
         if is_simulated:
             LOG.info(
                 "report_delivery run_id=%s status=simulated smtp_attempted=false smtp_accepted=false delivery_confirmed=false week=%s revision=%s pdf=%s eml=%s",
@@ -288,7 +425,7 @@ def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
             )
             print(f"SMTP relay принял сообщение; подтверждения попадания в почтовый ящик нет. PDF: {pdf_path}")
         if not log_persisted:
-            print("Не удалось записать JSONL-журнал; подробность сохранена в systemd journal.")
+            print("Не удалось записать один из журналов отчёта; подробность сохранена в журнале systemd.")
         return 0
     except ReportError as exc:
         error_code = exc.code
@@ -313,13 +450,7 @@ def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
         record.update(report_week=data.report_week.isoformat(), revision=data.revision)
     if message is not None:
         record.update(recipient=str(message["To"]), message_id=message["Message-ID"])
-    try:
-        _append_log(output_root, record)
-    except OSError as exc:
-        LOG.error(
-            "report_delivery_log_write_failed run_id=%s error_code=%s",
-            run_id, type(exc).__name__.casefold(),
-        )
+    _record_operation(output_root, record)
     LOG.error("report_delivery run_id=%s status=%s error_code=%s", run_id, record["status"], error_code)
     if delivery_unknown:
         print(f"Результат SMTP-передачи неизвестен; проверьте журнал relay до повтора. Код ошибки: {error_code}")
