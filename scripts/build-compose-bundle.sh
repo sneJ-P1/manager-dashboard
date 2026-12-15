@@ -12,9 +12,9 @@ git -C "$repo_root" archive \
     --format=tar.gz \
     --prefix=manager-dashboard/ \
     "$revision" \
-    .gitignore .env.example README.md compose.yaml .github infra ingest tests \
+    .dockerignore .gitignore .env.example README.md compose.yaml .github docs infra ingest tests \
     > "$archive"
-sha256sum "$archive" > "$archive.sha256"
+(cd "$output_directory" && sha256sum "${archive##*/}" > "${archive##*/}.sha256")
 
 printf 'Bundle: %s\n' "$archive"
 printf 'SHA-256: %s\n' "$(sha256sum "$archive" | cut -d ' ' -f 1)"
