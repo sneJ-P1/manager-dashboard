@@ -1,10 +1,12 @@
 # Руководство эксплуатации
 
-Команды выполняются под служебной учётной записью из `~/manager-dashboard`. Встроенные шаблоны systemd рассчитаны на этот путь. Подготовка рабочей копии для каждого формата описана в [инструкции по установке](installation.md).
+Команды выполняются под служебной учётной записью из `~/manager-dashboard`. Это рабочий каталог [службы стека](../infra/systemd/manager-dashboard-stack.service), не системный каталог пакета. Для нестандартного проекта во **всех** командах и службах указывайте то же имя Compose-проекта. Перед изменениями сверьте хост, каталог, проект и том БД.
+
+[Установка](installation.md) · [Работа с панелями](workflows.md) · [Схема книг](source-contract.md) · [Копирование и восстановление](recovery.md) · [Проверки поставки](maintenance.md)
 
 ## Первый запуск
 
-Подготовьте каталог и шаблон настроек.
+Ниже локальный запуск с нуля. На существующей установке перейдите к [обновлению](#обновление-и-восстановление). Подготовьте рабочую копию, не запускайте стек от root.
 
 ```sh
 umask 077
@@ -14,151 +16,170 @@ chmod 700 secrets output
 chmod 600 .env
 ```
 
-1. В `.env` задайте уникальные пароли, случайный `SUPERSET_SECRET_KEY` длиной не менее 32 символов и ID обеих таблиц. Сохраните ключ Superset в хранилище секретов вместе с конфигурацией.
-2. Положите ключ сервисного аккаунта с правом Viewer в `secrets/google-service-account.json` с правами `0600`. Настройте `SOURCE_LAYOUT_PATH` по [примеру](../ingest/source-layout.json). Сверьте постоянные ID, названия листов, диапазоны и минимальное число строк. Убедитесь, что в Google Cloud включён Sheets API. Для чтения времени изменения книги нужен Drive API.
-3. Для изолированного стенда включите `SUPERSET_BOOTSTRAP_LOCAL_USERS=true` и задайте три отдельных пароля. Bootstrap создаёт `local-admin`, `manager-demo` и `operator-demo`. Для корпоративного контура сначала согласуйте интеграцию входа. При отключённом bootstrap provisioner требует уже созданную уполномоченную учётную запись и её параметры `SUPERSET_PROVISION_USERNAME` и `SUPERSET_PROVISION_PASSWORD`.
+1. В [настройках](../.env.example) замените заглушки паролей на разные случайные значения. Сгенерируйте `SUPERSET_SECRET_KEY` длиной не менее 32 символов. Сохраните исходное значение в хранилище секретов: оно потребуется для восстановления метаданных. Не публикуйте `.env`, вывод `podman-compose config` и файлы из `output`.
+2. Укажите ID обеих книг и `SOURCE_LAYOUT_PATH`. Сверьте имена вкладок, границы и минимумы по [контракту](source-contract.md). Положите ключ сервисного аккаунта в `secrets/google-service-account.json`. Аккаунту достаточно Viewer на обе книги. Включите Google Sheets API, для времени изменения книг также Drive API. Проверьте исходящий HTTPS к Google.
+3. Только для изолированного пилота задайте `SUPERSET_BOOTSTRAP_LOCAL_USERS=true` и три разных пароля. Создаются недостающие `local-admin`, `manager-demo` и `operator-demo`. Отключение bootstrap не блокирует созданных пользователей, а правка паролей в `.env` не меняет существующие учётные записи. Для другого контура заранее настройте вход и уполномоченную учётную запись провайдера `db` для `SUPERSET_PROVISION_USERNAME` и `SUPERSET_PROVISION_PASSWORD`.
+4. Оставьте `REPORT_DELIVERY_MODE=simulated` до приёмки. Проверьте путь вывода отчётов и `BACKUP_STORAGE_PATH`. Подготовьте защищённые каталоги вне поставки. Проверьте синтаксис без вывода секретов. При ошибке любой команды не переходите к следующей.
 
 ```sh
 chmod 600 secrets/google-service-account.json
+podman-compose config >/dev/null
 podman-compose up -d --build --wait --wait-timeout 300 postgres superset nginx ingester
 podman-compose --profile provision run --rm dashboard-provisioner
+podman-compose ps
 curl -fsS http://127.0.0.1:8088/health
 ```
 
-После запуска проверьте историю чтения обеих таблиц в Superset. Если используете другой `SUPERSET_PORT`, подставьте его в URL. Запрос `/health` проверяет доступность Superset через Nginx. Для доступа с других машин согласуйте HTTPS, DNS, доверенный прокси и обработку Host, cookies и заголовков. Встроенный Nginx принимает Host `127.0.0.1` и `localhost`.
-
-| Роль Superset | Проверка при передаче |
-| --- | --- |
-| Руководитель · Gamma | Открываются обзор и карточки. Технический журнал недоступен. |
-| Оператор · Gamma + DashboardOperator | Открываются рабочие панели и технический журнал, видны готовность отчёта и результаты операций. |
-| Администратор · Admin | Доступны настройка ролей, provision и выгрузка конфигурации. |
+При другом `SUPERSET_PORT` замените порт. Ожидается HTTP 200 и успешная настройка пяти панелей. Затем проверьте доступ под разными ролями и время успешного чтения обоих источников. `/health` отвечает и при неверных настройках Google. До первой публикации пустая недельная история нормальна. Встроенный Nginx принимает Host `127.0.0.1` или `localhost`. До удалённого доступа согласуйте HTTPS, DNS, доверенный прокси, заголовки, cookies и корпоративную авторизацию.
 
 ## Рабочий цикл
 
-[Сценарии руководителя и оператора](workflows.md) описывают работу с панелями. Команды ниже выполняются на сервере. Проверьте, что обе таблицы успешно прочитаны, и согласуйте с владельцем данных закрытие недели. Для публикации укажите понедельник отчётной недели и дату состояния. Результат отражается в журнале и становится источником PDF.
+По умолчанию опрос начинается при старте и повторяется каждые 300 секунд (`POLL_INTERVAL_SECONDS`, минимум 60). Первым делом убедитесь в «Журнале загрузки», что **после последней правки** обе книги успешно прочитаны. Не ориентируйтесь только на отсутствие отметки об устаревании. Серверная проверка ниже показывает время по Москве, не раскрывая содержимое писем:
 
 ```sh
-podman-compose exec -T ingester python /app/app.py publish --week YYYY-MM-DD --as-of-date YYYY-MM-DD
-podman-compose --profile report run --rm weekly-report report-check
-podman-compose --profile report run --rm weekly-report report --sample
+podman-compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d dashboard_data <<'SQL'
+SELECT source_key, last_checked_at AT TIME ZONE 'Europe/Moscow' AS checked_msk,
+       last_change_observed_at AT TIME ZONE 'Europe/Moscow' AS changed_msk, is_stale
+FROM v_source_health ORDER BY source_key;
+SELECT (SELECT count(*) FROM object_current) AS objects,
+       (SELECT count(*) FROM status_block_current) AS blocks,
+       (SELECT count(*) FROM mail_current) AS letters;
+SELECT run_id, run_type, status, error_code, requested_week, publication_revision
+FROM v_ingest_log ORDER BY started_at DESC LIMIT 5;
+SELECT * FROM v_report_readiness;
+SQL
 ```
 
-`--sample` создаёт PDF и MIME-файл по последнему опубликованному срезу в локальном каталоге отчётов. Для плановой рассылки настройте `REPORT_DELIVERY_MODE=smtp`, один адрес отправителя, один адрес получателя и relay с STARTTLS или TLS. Перед включением расписания проверьте доставку на согласованный тестовый адрес. При ручной отправке сначала выполните `report-check`. Статус `accepted_by_relay` означает, что relay принял письмо. При `delivery_unknown` сверьте идентификатор сообщения с журналом relay перед повтором. Сохраняйте каталог отчётов вместе с `log/delivery-reservations/` при смене установки. Эти отметки защищают от повторной отправки одной ревизии тому же получателю.
+В `v_source_health` нужны две строки (`status`, `mail_register`) с `is_stale=false`. До публикации текущей недели состояние «Срез за неделю не опубликован» ожидаемо. Сверьте объёмы с владельцем. Для внепланового чтения есть `podman-compose exec -T ingester python /app/app.py once`. Это **запись в БД**, а не предварительный просмотр.
 
-Чтобы вернуть опубликованный срез к существующей ревизии той же недели, подставьте дату понедельника и номер ревизии:
+### Публикация и откат
+
+После согласования замените `YYYY-MM-DD` на фактические даты. `--week` всегда понедельник. `--as-of-date` задаёт подпись общей даты состояния. Она **не восстанавливает прошлое** и не заменяет B2 карточек. Команда берёт последнюю принятую загрузку, не обращаясь к Google.
+
+```sh
+podman-compose exec -T ingester python /app/app.py publish \
+  --week YYYY-MM-DD --as-of-date YYYY-MM-DD
+```
+
+Проверьте `publish_succeeded`, неделю, `revision`, `created` и состав в истории. При совпадении выбранного среза и даты номер не меняется. При расхождении приостановите отправку, согласуйте новую публикацию или возврат. Найдите ревизию в истории успешных публикаций для **той же недели**. Подставьте её номер вместо `1` и укажите причину длиной от 1 до 200 символов:
 
 ```sh
 podman-compose exec -T ingester python /app/app.py rollback \
   --week YYYY-MM-DD --revision 1 --reason 'Возврат к согласованному срезу'
 ```
 
-Откат меняет выбранную ревизию, сохраняет остальные и записывает причину в журнал. Отправленные письма при этом остаются у получателей.
+Проверьте `rollback_succeeded` и карточку объекта. Меняется только указатель ревизии. Откат не возвращает содержимое книг, не изменяет текущий обзор, не отменяет отправленных писем и не подтверждает свежесть для новой отправки.
+
+### Предварительная проверка и образец
+
+```sh
+podman-compose --profile report run --rm weekly-report report-check
+podman-compose --profile report run --rm weekly-report report --sample
+```
+
+| Команда после `weekly-report` | Неделя | Эффект |
+| --- | --- | --- |
+| `report-check` | Текущая по Москве | Проверяет настройки и готовность данных, записывает `simulated`, `ready` или `failed`. Не проверяет соединение с SMTP. |
+| `report --sample` | Максимальная опубликованная | Всегда без SMTP. Перезаписывает `pdf/sample-weekly-object-report.pdf` и `email/sample-weekly-object-report.eml` в каталоге отчётов. Не доказывает готовность отправки за текущую неделю. |
+| `report` | Текущая по Москве | В режиме имитации сохраняет файлы. В `smtp` проверяет готовность повторно при чтении среза и отправляет письмо. |
+| `report --week YYYY-MM-DD` | Выбранный понедельник | Выполняет настроенный режим, **включая реальную отправку**. Для другой недели нет проверки свежести текущей недели, согласуйте адрес и ревизию отдельно. |
+
+Команды возвращают 0 при успешной операции, 1 при обработанном отказе, 2 при ошибке аргументов. `report --sample` несовместим с `--week`. Для визуальной проверки конкретной прошлой недели используйте отдельное окружение с `REPORT_DELIVERY_MODE=simulated`.
+
+### Подключение почты
+
+- `REPORT_SUMMARY_FIELDS`: один или оба ключа `topic_status,short_status` через запятую, без повторов. `REPORT_OUTPUT_PATH` на хосте по умолчанию `./output` (в контейнере `/output`). В имитации имена обычных файлов включают понедельник и ревизию, в SMTP архив находится в `smtp/<run_id>/pdf` и `smtp/<run_id>/email`.
+- Задайте ровно один адрес в `REPORT_SENDER` и один в `REPORT_RECIPIENT`, укажите `SMTP_HOST`, `SMTP_PORT` (по умолчанию 587), `SMTP_TIMEOUT_SECONDS` (20). `SMTP_USERNAME` и `SMTP_PASSWORD` либо задаются парой, либо оба пусты. Включите ровно один режим TLS: `SMTP_STARTTLS=true` и `SMTP_USE_SSL=false` либо наоборот.
+- Только после согласования тестового адресата переключите `REPORT_DELIVERY_MODE=smtp`, выполните `report-check`, затем для подтверждённой ручной отправки **один раз** `podman-compose --profile report run --rm weekly-report report`. Проверьте запись у почтового сервера и вложение у получателя. До этого не включайте таймер рассылки.
+
+## Подтверждение удалений
+
+`source_removal_requires_confirmation` означает, что загрузчик не принял набор, в котором исчезли ранее известные блоки или письма. До выяснения причины **не подтверждайте** операцию. Если причина в неверной границе, фильтрации при переносе или незавершённой правке, восстановите данные и дождитесь штатного чтения.
+
+1. В `podman-compose logs --since 30m ingester` найдите отказ с нужным `run_id`. Сверьте `blocks` и `mail`. Это количества исчезнувших записей, не их список. С владельцем сравните текущие ключи и обе книги, выявите конкретные пропажи, проверьте секции и одобрите весь набор изменений. Сохраните возможность восстановления.
+2. Только при подтверждённом намерении удалить эти записи приостановите правки и подставьте значение `confirmation` из той же строки: 64 шестнадцатеричных символа в нижнем регистре.
+
+```sh
+podman-compose exec -T ingester python /app/app.py once \
+  --confirm-removals SHA256_ИЗ_СОГЛАСОВАННОЙ_ПОПЫТКИ
+```
+
+3. Команда заново читает обе книги. При изменении входных данных с удалениями прежнее подтверждение не подойдёт. Повторите сверку, не подставляйте новый отпечаток автоматически. Если удалений уже нет, `once` может выполнить обычную загрузку. Подтверждение не обходит минимумы, ошибки полей или `source_object_missing`.
+4. Проверьте успешный запуск, новые количества, контрольные записи и готовность отчёта. Удаление в текущих данных не меняет сохранённые недельные срезы.
 
 ## Диагностика
 
-| Признак | Действие |
+| Признак или код | Что проверить и как понять, что исправлено |
 | --- | --- |
-| Панель недоступна | Выполните `podman-compose ps`, проверьте `/health`, затем `podman-compose logs --since 30m nginx superset postgres`. Ответ 421 указывает на отклонённый Host. |
-| Данные устарели | Откройте технический журнал и выполните `podman-compose logs --since 30m ingester`. Сверьте ID таблиц, Viewer-доступ, сетевую доступность Google APIs, структуру листов и код ошибки. До следующей успешной загрузки остаётся последний успешный набор. |
-| Отчёт не готов или не отправился | Проверьте дату и ревизию опубликованного среза, готовность источников, код ошибки в журнале и файл `output/log/report-deliveries.jsonl` или его аналог в настроенном каталоге. |
-| Плановое задание пропущено | Проверьте `systemctl --user list-timers 'manager-dashboard-*'` и `journalctl --user -u manager-dashboard-report.service -u manager-dashboard-report-check.service -u manager-dashboard-backup.service --since today`. |
+| Панель недоступна, 421, 502 | `podman-compose ps`, `/health`, `podman-compose logs --since 30m nginx superset postgres`. 421: отклонён Host. 502: проверьте готовность Superset и его подключение к БД. Нужны ответ 200, вход и данные на панели. |
+| HTTP 200 на `/health`, но ошибка диаграммы | Сверьте миграции, имя витрины и колонки, роль. Проверьте результат provisioner, не пересоздавайте БД. Повторите настройку и проверьте все диаграммы, включая «Свежесть данных» и «Историю проверок таблиц». |
+| `google_http_403`, `google_http_404`, `google_http_429`, `google_network_error` | Проверьте Viewer, ID и доступность обеих книг, API, сеть и квоты. Не запускайте серию ручных опросов. Убедитесь в новом успешном чтении. Только `drive_metadata_unavailable` не блокирует чтение значений. |
+| `source_layout_invalid`, `status_card_incomplete`, `mail_section_incomplete`, `mail_register_header_mismatch` | Сверьте [схему, минимумы и шапки](source-contract.md). Не снижайте минимум, пока не найдена причина пропажи. |
+| `mail_object_not_found`, `mail_number_duplicate`, `mail_invalid_date`, `status_block_label_invalid` | Сопоставьте I с A1, направление и номер между секциями, отображение дат и уникальность подписей. После исправления дождитесь принятия **обоих** источников. |
+| `poll_or_publish_in_progress`, давно `running` | Дождитесь окончания операции, сверьте `run_id` с журналом контейнера. После аварии старая запись `running` не доказывает, что блокировка удерживается. Не переписывайте журнал вручную. |
+| `snapshot_sources_stale`, `snapshot_source_layout_changed`, `snapshot_ranges_incomplete` | Сверьте конфигурацию и последний успешный опрос, перечитайте обе книги. Если поменяли путь или заменили файл атомарно, пересоздайте `ingester` с тем же проектом. |
+| `report_sources_not_fresh`, `report_week_not_ready`, `report_data_changed_since_publication` | Проверьте текущий понедельник, оба источника и выбранную ревизию. Согласуйте изменения, при необходимости повторите публикацию. Перезапустите `report-check`, не саму отправку. |
+| `delivery_unknown`, `smtp_delivery_already_reserved`, журнал не записался | Остановите повторные попытки. Сверьте `output/log/report-deliveries.jsonl`, «Историю отчётной почты» и **исходные** `run_id` и `message_id` из `log/delivery-reservations/` с почтовой системой. Новая неудачная попытка может иметь иной ID. Не удаляйте отметку наугад. Если relay принял сообщение, повторять нельзя. Если результат неясен, передайте решение ответственному за почту. |
+| Таймер не сработал | Проверьте часы, пользовательский менеджер служб, `systemctl --user list-timers --all 'manager-dashboard-*'` и `journalctl --user -u manager-dashboard-report.service -u manager-dashboard-report-check.service -u manager-dashboard-backup.service --since today`. |
 
-Ошибки Nginx пишутся в журнал контейнера. Журнал HTTP-запросов доступен через `podman-compose exec nginx tail -n 100 /tmp/access.log` и очищается при пересоздании. Порядок хранения и сбора журналов согласуйте с эксплуатацией.
+Журнал ошибок Nginx доступен через контейнер; `podman-compose exec nginx tail -n 100 /tmp/access.log` покажет последние запросы до пересоздания. Из журналов отчётов и HTTP можно извлечь адреса и идентификаторы. Ограничьте доступ, передавайте только необходимые сведения. При эскалации приложите версию поставки, время, операцию, `run_id`, код и результаты проверок.
 
 ## Расписание и резервное копирование
 
-Перед включением таймеров соберите профиль backup, настройте отдельное хранилище `BACKUP_STORAGE_PATH` и файл `secrets/restic-password` с правами `0600`. Инициализируйте только новый репозиторий Restic.
+До установки таймеров настройте [репозиторий Restic и проверьте восстановление](recovery.md). Убедитесь, что путь и имя проекта совпадают со службами, пользовательский менеджер работает после выхода пользователя и перезагрузки. Переносите только согласованные службы; на существующем узле сначала сравните локальные изменения.
 
 ```sh
-podman-compose --profile backup build postgres-backup
-podman-compose --profile backup run --rm postgres-backup init
-podman-compose --profile backup run --rm postgres-backup run
-podman-compose --profile backup run --rm postgres-backup check
+units="$HOME/.config/systemd/user"
+mkdir -p "$units"
+cp infra/systemd/manager-dashboard-* infra/report/systemd/manager-dashboard-* \
+   infra/backup/systemd/manager-dashboard-* "$units/"
+systemctl --user daemon-reload
+systemctl --user list-timers --all 'manager-dashboard-*'
 ```
 
-Установите необходимые шаблоны из `infra/systemd/`, `infra/backup/systemd/` и `infra/report/systemd/` в `~/.config/systemd/user/`. После `systemctl --user daemon-reload` включите согласованные службы и таймеры. Сверьте, что менеджер пользовательских служб работает после выхода и перезагрузки. По шаблонам проверка готовности стартует в понедельник в 09:00, отчёт в 09:45, резервирование в воскресенье в 02:00 с задержкой до 15 минут. Время московское. Снимок Restic включает обе базы. Отдельно храните конфигурацию, секреты, исходное значение ключа Superset и данные о доставках.
+Копирование файлов само по себе не включает новые таймеры. После приёмки включайте выбранные единицы по отдельности: `systemctl --user enable --now ИМЯ`. Все таймеры используют `Persistent=true`, поэтому пропущенная задача может стартовать сразу после активации. **Проверьте режим доставки до включения.**
+
+| Единица | Действие по московскому времени |
+| --- | --- |
+| `manager-dashboard-stack.service` | При запуске поднимает обычные сервисы; остановка этой службы останавливает и PostgreSQL. |
+| `manager-dashboard-report-check.timer` | Понедельник, 09:00. Проверка готовности. |
+| `manager-dashboard-report.timer` | Понедельник, 09:45. Повторный `report-check` перед `report`. При отказе проверки отчёт не запускается. |
+| `manager-dashboard-backup.timer` | Воскресенье, 02:00 с задержкой до 15 минут. Создание снимка и очистка по политике хранения. |
+
+Ни один таймер не публикует неделю. Назначьте ответственного за публикацию до проверки. После активации повторите `list-timers`, проверьте `NEXT` и после первого выполнения журнал соответствующей службы.
 
 ## Обновление и восстановление
 
-1. Согласуйте окно, остановите таймеры отчёта и копирования, завершите текущие задания. Зафиксируйте версию и имя Compose-проекта. Сделайте и проверьте резервную копию обеих баз, сохраните конфигурацию и файлы прошлой версии.
-2. Для RPM/DEB после обновления пакета перенесите из `/usr/share/manager-dashboard` штатные файлы в рабочий каталог, для архива возьмите их из новой распаковки. Заменяйте только файлы приложения и шаблоны. Сохраните `.env`, секреты, рабочую схему источников, согласованные изменения конфигурации и каталог отчётов. Сохраните имя Compose-проекта и том PostgreSQL.
-3. Соберите образы командой `podman-compose build superset ingester`. Остановите загрузчик и Superset. Для базы на 012 задайте `DASHBOARD_REPORT_PASSWORD` в `.env`, пересоздайте PostgreSQL с тем же томом, дождитесь готовности и примените 013, 014 и 015 по порядку. Для базы на 013 примените 014, затем 015. Миграция 015 восстанавливает права резервного копирования журнала отчётов. Если база уже на 014 и резервное копирование упало на `report_operation_run`, остановите задания, примените только 015 и повторите копирование до остальных изменений. Используйте `psql` с остановкой при ошибке:
+1. Согласуйте окно, запишите текущую ревизию приложения, имя проекта, том и последний выполненный SQL-файл. Автоматического реестра миграций не предусмотрено. Если версия БД неизвестна, остановитесь и сверяйте схему с SQL на копии. Остановите таймеры, дождитесь завершения активных задач. Не останавливайте службу стека целиком, пока нужна БД.
+2. Подготовьте [проверенную резервную копию](recovery.md), сохраните прежние файлы и образы. Исключение: если после 014 копирование уже не проходит на `report_operation_run`, остановите запись, убедитесь в наличии предыдущего исправного снимка, примените только 015 для исправления владельца и повторите копирование до остальных изменений.
+3. Из новой поставки перенесите управляемые файлы, не заменяя рабочие `.env`, схему, секреты и каталог отчётов. Сохраните имя проекта и том. Соберите `podman-compose build superset ingester`, при необходимости пересоберите профиль backup. Остановите `podman-compose stop ingester nginx superset`. Сверьте, что контейнер PostgreSQL видит актуальные файлы в `/migrations`. Для перехода с 012 задайте `DASHBOARD_REPORT_PASSWORD` и пересоздайте только контейнер PostgreSQL с тем же томом и новой конфигурацией. Дождитесь готовности.
+4. Выберите **только недостающие** файлы из таблицы по возрастанию номера. Применяйте под `postgres` к `dashboard_data` до запуска нового загрузчика. На пустом томе [инициализация](../infra/postgres/init/20-dashboard-schema.sql) уже применяет все шаги. `down -v` уничтожит обе базы и не является способом обновления.
 
-   ```sh
-   podman-compose exec -T postgres pg_isready -h 127.0.0.1 -U postgres -d dashboard_data
-   podman-compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d dashboard_data -f /migrations/014-report-operations.sql
-   podman-compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d dashboard_data -f /migrations/015-report-backup-ownership.sql
-   ```
+| Уже применено | Следующие файлы из `/migrations` |
+| --- | --- |
+| 012 | `013-reliable-publication.sql`, затем шаги с 013 |
+| 013 | `014-report-operations.sql`, затем шаги с 014 |
+| 014 | `015-report-backup-ownership.sql`, затем шаг с 015 |
+| 015 | `016-report-readiness.sql`: уточняет свежесть и учитывает повторное подтверждение выбранной ревизии |
+| 016 | Дополнительные SQL-файлы для этой версии не нужны |
 
-   Для шага 013 используется тот же вызов с `/migrations/013-reliable-publication.sql`. Скрипты первоначальной инициализации срабатывают только на пустом томе. `down -v` удаляет том вместе с обеими базами.
-4. Пересоздайте сервисы через `podman-compose up -d --force-recreate superset nginx ingester`, запустите provisioner и проверьте вход, данные, права, `/health` и готовность отчёта. Возобновите расписание после проверок.
-
-При сбое после изменения схемы остановите обновление и сохраните логи. Выберите согласованный снимок Restic и проверьте его целостность и состав:
-
-```sh
-podman-compose --profile backup run --no-deps --rm -T postgres-backup snapshots
-podman-compose --profile backup run --no-deps --rm -T postgres-backup ls SNAPSHOT_ID
-podman-compose --profile backup run --no-deps --rm -T postgres-backup check
-```
-
-Сначала восстановите **обе** базы в отдельный Compose-проект с новым томом, отдельной рабочей копией файлов и совместимыми версиями контейнеров. Используйте исходный `.env`, включая прежний `SUPERSET_SECRET_KEY`. Отдельный каталог важен на Podman с SELinux: bind-mount `:Z` получает частную метку контейнера, и две копии проекта не должны одновременно перемаркировать один файл. Пример ниже использует код из совместимого пакета, настроенный `BACKUP_STORAGE_PATH` и исходный `secrets/restic-password`. Для установки из архива скопируйте файлы из распакованного архива вместо `/usr/share/manager-dashboard`. На новом узле заранее соберите образ backup командой `podman-compose --profile backup build postgres-backup` из рабочей копии.
+Пример **только для базы на 015**. Для более ранних шагов используйте тот же вызов `psql` с соответствующим именем файла. При первой ошибке остановите переход.
 
 ```sh
-umask 077
-SOURCE_DIR="$HOME/manager-dashboard"
-RESTORE_DIR="$HOME/manager-dashboard-restore"
-mkdir -m 700 "$RESTORE_DIR"
-mkdir -m 700 "$RESTORE_DIR/secrets"
-cp -R /usr/share/manager-dashboard/. "$RESTORE_DIR/"
-cp "$SOURCE_DIR/.env" "$RESTORE_DIR/.env"
-install -m 600 "$SOURCE_DIR/secrets/restic-password" "$RESTORE_DIR/secrets/restic-password"
-cd "$RESTORE_DIR" || exit 1
-
-RESTORE_DUMPS=$(mktemp -d) || exit 1
-RESTORE_PROJECT=manager-dashboard-restore
-
-# Отдельный проект создаст новый том PostgreSQL и штатные роли.
-podman-compose -p "$RESTORE_PROJECT" up -d --wait --wait-timeout 300 postgres
-
-# Сохраните два дампа из одного и того же снимка.
-podman-compose --profile backup run --no-deps --rm -T postgres-backup \
-  dump SNAPSHOT_ID /tmp/manager-dashboard-backup/dashboard_data.dump \
-  > "$RESTORE_DUMPS/dashboard_data.dump"
-podman-compose --profile backup run --no-deps --rm -T postgres-backup \
-  dump SNAPSHOT_ID /tmp/manager-dashboard-backup/superset_meta.dump \
-  > "$RESTORE_DUMPS/superset_meta.dump"
-
-# Очистите только базы нового проекта, сохранив созданные роли.
-podman-compose -p "$RESTORE_PROJECT" exec -T postgres \
-  psql -v ON_ERROR_STOP=1 -U postgres -d postgres <<'SQL'
-SELECT pg_terminate_backend(pid)
-FROM pg_stat_activity
-WHERE datname IN ('dashboard_data', 'superset_meta') AND pid <> pg_backend_pid();
-DROP DATABASE dashboard_data;
-DROP DATABASE superset_meta;
-CREATE DATABASE dashboard_data OWNER dashboard_app;
-CREATE DATABASE superset_meta OWNER superset_app;
-SQL
-
-podman-compose -p "$RESTORE_PROJECT" exec -T postgres \
-  pg_restore -U postgres -d dashboard_data --exit-on-error < "$RESTORE_DUMPS/dashboard_data.dump"
-podman-compose -p "$RESTORE_PROJECT" exec -T postgres \
-  pg_restore -U postgres -d superset_meta --exit-on-error < "$RESTORE_DUMPS/superset_meta.dump"
-
-# Superset использует восстановленную базу метаданных и исходный ключ.
-podman-compose -p "$RESTORE_PROJECT" up -d --wait --wait-timeout 300 superset
-podman-compose -p "$RESTORE_PROJECT" exec -T superset python -c \
-  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=5).read().decode())"
+podman-compose exec -T postgres pg_isready -h 127.0.0.1 -U postgres -d dashboard_data
+podman-compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres \
+  -d dashboard_data -f /migrations/016-report-readiness.sql
 ```
 
-Убедитесь, что владельцы баз и объектов — `dashboard_app` и `superset_app`, восстановлены ожидаемые учётные записи и роли Superset, руководитель не видит журнал, а оператор видит. Сверьте readiness и опубликованный недельный срез. Если проверки прошли, переключайте приложение на восстановленный проект. Удалите временные дампы после проверки, но сохраняйте восстановленный том до завершения приёмки. Сервис backup монтирует Restic-хранилище для записи: Restic создаёт служебную блокировку даже при чтении дампа. Измеренное время на локальном стенде не заменяет замер в контуре заказчика.
+После успешных миграций пересоздайте рабочие сервисы и обновите панели:
+
+```sh
+podman-compose up -d --force-recreate --wait --wait-timeout 300 superset nginx ingester
+podman-compose --profile provision run --rm dashboard-provisioner
+```
+
+Superset применяет миграции своей БД при старте. При сбое сохраните журнал и не запускайте старую версию поверх потенциально несовместимой схемы. Вернитесь к проверенной паре «приложение + обе базы» через [отдельное восстановление](recovery.md). `rollback` откатывает только недельную публикацию.
 
 ## Проверки перед передачей
 
-Назначьте ответственных за сервис, закрытие недели и поддержку. Подтвердите корпоративный вход и HTTPS, контракт таблиц, пробную доставку SMTP, резервирование и пробное восстановление.
-
-Для модульной проверки загрузчика и подготовки отчётов используйте Python 3.12 с зависимостями из `ingest/requirements.txt`:
-
-```sh
-python -m unittest discover -s ingest
-```
+Проведите [приёмку](maintenance.md#приёмка), запишите версию схемы и результат восстановления. Подтвердите владельцев данных, сервиса, закрытия недели и почты, доступ по HTTPS, корпоративный вход, рабочие диапазоны, тестовую доставку и расписание. Возобновляйте таймеры только после согласования.
