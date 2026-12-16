@@ -13,6 +13,83 @@ from sheets_source import IngestError, canonical_hash, range_specs, read_layout
 LOG = logging.getLogger("dashboard_ingest")
 
 
+def _hash_rows(cursor: psycopg2.extensions.cursor) -> list[dict]:
+    # Preserve the v1 fingerprint (column names, sort order and ISO dates).
+    columns = [column.name for column in cursor.description]
+    return [
+        {key: value.isoformat() if isinstance(value, date) else value
+         for key, value in zip(columns, row)}
+        for row in cursor
+    ]
+
+
+def _snapshot_hash(cursor: psycopg2.extensions.cursor, expected_ids: set[str]) -> tuple[str, int]:
+    cursor.execute(
+        """
+        SELECT object_id, title, topic_status, short_status, basis,
+               description, as_of_date, source_key, source_sheet
+        FROM object_current ORDER BY object_id
+        """
+    )
+    objects = _hash_rows(cursor)
+    if {item["object_id"] for item in objects} != expected_ids:
+        raise IngestError("snapshot_objects_incomplete")
+
+    cursor.execute(
+        """
+        SELECT object_id, block_key, label, value, position
+        FROM status_block_current ORDER BY object_id, position, block_key
+        """
+    )
+    blocks = _hash_rows(cursor)
+    if {block["object_id"] for block in blocks} != expected_ids:
+        raise IngestError("snapshot_status_blocks_empty")
+
+    cursor.execute(
+        """
+        SELECT mail_id, object_id, direction, number, mail_date, sender,
+               recipient, content, control_deadline, status_comment, source_section, position
+        FROM mail_current ORDER BY object_id, mail_date, position, mail_id
+        """
+    )
+    content_hash = canonical_hash({"objects": objects, "status_blocks": blocks, "mail": _hash_rows(cursor)})
+    return content_hash, len(blocks)
+
+
+def _copy_snapshot(cursor: psycopg2.extensions.cursor, snapshot_id: str) -> None:
+    # Each table is copied inside PostgreSQL from the same snapshot used for hashing.
+    cursor.execute(
+        """
+        INSERT INTO weekly_object_snapshot
+            (snapshot_id, object_id, title, topic_status, short_status, basis, description,
+             as_of_date, source_key, source_sheet, source_hash)
+        SELECT %s, object_id, title, topic_status, short_status, basis, description,
+               as_of_date, source_key, source_sheet, source_hash
+        FROM object_current
+        """,
+        (snapshot_id,),
+    )
+    cursor.execute(
+        """
+        INSERT INTO weekly_status_block_snapshot
+            (snapshot_id, object_id, block_key, label, value, position)
+        SELECT %s, object_id, block_key, label, value, position FROM status_block_current
+        """,
+        (snapshot_id,),
+    )
+    cursor.execute(
+        """
+        INSERT INTO weekly_mail_snapshot
+            (snapshot_id, mail_id, object_id, direction, number, mail_date, sender,
+             recipient, content, control_deadline, status_comment, source_section, position)
+        SELECT %s, mail_id, object_id, direction, number, mail_date, sender,
+               recipient, content, control_deadline, status_comment, source_section, position
+        FROM mail_current
+        """,
+        (snapshot_id,),
+    )
+
+
 def rollback_publication(
     conn: psycopg2.extensions.connection, report_week: date, revision: int, run_id: uuid.UUID,
 ) -> None:
@@ -82,6 +159,7 @@ def publish_once(
 
         with conn:
             with conn.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 layout = read_layout()
                 layout_hash = canonical_hash(layout)
                 specs = range_specs(layout)
@@ -92,14 +170,16 @@ def publish_once(
                     """
                     SELECT source_key, last_success_at,
                            last_success_at > CURRENT_TIMESTAMP - INTERVAL '30 minutes',
-                           run.source_layout_hash
+                           run.source_layout_hash, run.run_id
                     FROM source_state AS state
                     JOIN source_ingest_run AS run ON run.run_id = state.last_run_id
+                    WHERE run.run_type = 'poll' AND run.status = 'succeeded'
                     ORDER BY source_key
                     """
                 )
                 source_rows = cursor.fetchall()
-                if {row[0] for row in source_rows} != expected_source_keys:
+                if ({row[0] for row in source_rows} != expected_source_keys
+                        or len({row[4] for row in source_rows}) != 1):
                     raise IngestError("snapshot_sources_incomplete")
                 if any(not row[2] for row in source_rows):
                     raise IngestError("snapshot_sources_stale")
@@ -118,90 +198,8 @@ def publish_once(
                 }:
                     raise IngestError("snapshot_ranges_incomplete")
 
-                cursor.execute(
-                    """
-                    SELECT object_id, title, topic_status, short_status, basis,
-                           description, as_of_date, source_key, source_sheet, source_hash
-                    FROM object_current
-                    ORDER BY object_id
-                    """
-                )
-                object_rows = cursor.fetchall()
                 expected_object_ids = {item["id"] for item in layout["objects"]}
-                if {row[0] for row in object_rows} != expected_object_ids:
-                    raise IngestError("snapshot_objects_incomplete")
-
-                cursor.execute(
-                    """
-                    SELECT object_id, block_key, label, value, position
-                    FROM status_block_current
-                    ORDER BY object_id, position, block_key
-                    """
-                )
-                block_rows = cursor.fetchall()
-                if not block_rows:
-                    raise IngestError("snapshot_status_blocks_empty")
-
-                cursor.execute(
-                    """
-                    SELECT mail_id, object_id, direction, number, mail_date, sender,
-                           recipient, content, control_deadline, status_comment,
-                           source_section, position
-                    FROM mail_current
-                    ORDER BY object_id, mail_date, position, mail_id
-                    """
-                )
-                mail_rows = cursor.fetchall()
-
-                objects = [
-                    {
-                        "object_id": row[0],
-                        "title": row[1],
-                        "topic_status": row[2],
-                        "short_status": row[3],
-                        "basis": row[4],
-                        "description": row[5],
-                        "as_of_date": row[6].isoformat() if row[6] else None,
-                        "source_key": row[7],
-                        "source_sheet": row[8],
-                        "source_hash": row[9].strip(),
-                    }
-                    for row in object_rows
-                ]
-                blocks = [
-                    {
-                        "object_id": row[0],
-                        "block_key": row[1],
-                        "label": row[2],
-                        "value": row[3],
-                        "position": row[4],
-                    }
-                    for row in block_rows
-                ]
-                mail = [
-                    {
-                        "mail_id": row[0],
-                        "object_id": row[1],
-                        "direction": row[2],
-                        "number": row[3],
-                        "mail_date": row[4].isoformat(),
-                        "sender": row[5],
-                        "recipient": row[6],
-                        "content": row[7],
-                        "control_deadline": row[8].isoformat() if row[8] else None,
-                        "status_comment": row[9],
-                        "source_section": row[10],
-                        "position": row[11],
-                    }
-                    for row in mail_rows
-                ]
-                hash_objects = [
-                    {key: value for key, value in item.items() if key != "source_hash"}
-                    for item in objects
-                ]
-                content_hash = canonical_hash(
-                    {"objects": hash_objects, "status_blocks": blocks, "mail": mail}
-                )
+                content_hash, block_count = _snapshot_hash(cursor, expected_object_ids)
 
                 cursor.execute(
                     """
@@ -235,40 +233,7 @@ def publish_once(
                         """,
                         (str(snapshot_id), report_week, revision, as_of_date, content_hash, str(run_id)),
                     )
-                    cursor.executemany(
-                        """
-                        INSERT INTO weekly_object_snapshot
-                            (snapshot_id, object_id, title, topic_status, short_status,
-                             basis, description, as_of_date, source_key, source_sheet, source_hash)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """,
-                        [
-                            (
-                                str(snapshot_id), row[0], row[1], row[2], row[3], row[4], row[5],
-                                row[6], row[7], row[8], row[9].strip(),
-                            )
-                            for row in object_rows
-                        ],
-                    )
-                    cursor.executemany(
-                        """
-                        INSERT INTO weekly_status_block_snapshot
-                            (snapshot_id, object_id, block_key, label, value, position)
-                        VALUES (%s, %s, %s, %s, %s, %s)
-                        """,
-                        [(str(snapshot_id), *row) for row in block_rows],
-                    )
-                    if mail_rows:
-                        cursor.executemany(
-                            """
-                            INSERT INTO weekly_mail_snapshot
-                                (snapshot_id, mail_id, object_id, direction, number, mail_date,
-                                 sender, recipient, content, control_deadline, status_comment,
-                                 source_section, position)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            """,
-                            [(str(snapshot_id), *row) for row in mail_rows],
-                        )
+                    _copy_snapshot(cursor, str(snapshot_id))
                     cursor.execute(
                         """
                         INSERT INTO published_snapshot (report_week, snapshot_id, updated_at)
@@ -289,7 +254,7 @@ def publish_once(
                         publication_revision = %s
                     WHERE run_id = %s
                     """,
-                    (len(expected_range_keys), len(objects), content_hash, revision, str(run_id)),
+                    (len(expected_range_keys), len(expected_object_ids), content_hash, revision, str(run_id)),
                 )
 
         LOG.info(
@@ -298,8 +263,8 @@ def publish_once(
             report_week.isoformat(),
             revision,
             snapshot_id,
-            len(objects),
-            len(blocks),
+            len(expected_object_ids),
+            block_count,
             str(created).lower(),
         )
         return True

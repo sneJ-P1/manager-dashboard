@@ -17,3 +17,4 @@ RESET ROLE;
 \i /migrations/013-reliable-publication.sql
 \i /migrations/014-report-operations.sql
 \i /migrations/015-report-backup-ownership.sql
+\i /migrations/016-report-readiness.sql

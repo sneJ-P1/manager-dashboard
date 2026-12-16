@@ -81,11 +81,16 @@ def _rows_for_week(
     return objects, blocks
 
 
-def load_report_data(report_week: date | None) -> ReportData:
+def load_report_data(report_week: date | None, *, require_ready: bool = False) -> ReportData:
     conn = db_connect()
     try:
         conn.set_session(isolation_level="REPEATABLE READ", readonly=True)
         with conn.cursor() as cursor:
+            if require_ready:
+                readiness = _read_readiness(cursor)
+                validate_readiness(readiness)
+                if readiness["Отчётная неделя"] != report_week:
+                    raise ReportError("report_week_not_ready")
             if report_week is None:
                 cursor.execute(
                     """
@@ -143,16 +148,28 @@ def load_report_data(report_week: date | None) -> ReportData:
         conn.close()
 
 
+def _read_readiness(cursor: psycopg2.extensions.cursor) -> dict[str, Any]:
+    cursor.execute("SELECT * FROM v_report_readiness")
+    result = cursor.fetchone()
+    if result is None:
+        raise ReportError("report_readiness_unavailable")
+    return dict(zip((column.name for column in cursor.description), result))
+
+
+def validate_readiness(readiness: dict[str, Any]) -> None:
+    if not readiness["sources_fresh"]:
+        raise ReportError("report_sources_not_fresh")
+    if readiness["Изменились после публикации"] > 0:
+        raise ReportError("report_data_changed_since_publication")
+    if not readiness["snapshot_published"] or not readiness["object_count"]:
+        raise ReportError("report_week_not_ready")
+
+
 def load_report_readiness() -> dict[str, Any]:
     conn = db_connect()
     try:
         with conn.cursor() as cursor:
-            cursor.execute('SELECT * FROM v_report_readiness')
-            columns = [item.name for item in cursor.description]
-            result = cursor.fetchone()
-            if result is None:
-                raise ReportError("report_readiness_unavailable")
-            return dict(zip(columns, result))
+            return _read_readiness(cursor)
     except psycopg2.Error as exc:
         raise ReportError("report_readiness_unavailable") from exc
     finally:

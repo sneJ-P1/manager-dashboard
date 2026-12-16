@@ -31,13 +31,66 @@ class SheetsSourceTests(unittest.TestCase):
 
     def test_google_auth_transport_failure_is_retried(self):
         response = Mock(ok=True)
-        response.json.return_value = {"values": [["Объект"]]}
+        response.json.return_value = {
+            "spreadsheetId": "book",
+            "valueRanges": [{"range": "'Лист'!A1", "values": [["Объект"]]}],
+        }
         reader = SheetsReader.__new__(SheetsReader)
         reader.session = Mock()
         reader.session.get.side_effect = [TransportError("temporary network failure"), response]
         with patch("sheets_source.time.sleep"):
-            self.assertEqual(reader.read(RangeSpec("card", "status", "book", "'Лист'!A1", 1, 1)), [["Объект"]])
+            spec = RangeSpec("card", "status", "book", "'Лист'!A1", 1, 1)
+            self.assertEqual(reader.read_ranges([spec]), {"card": [["Объект"]]})
         self.assertEqual(reader.session.get.call_count, 2)
+
+    def test_batch_groups_by_book_and_pads_omitted_values(self):
+        reader = SheetsReader.__new__(SheetsReader)
+        reader.session = Mock()
+
+        def respond(url, *, params, timeout):
+            self.assertTrue(url.endswith("/values:batchGet"))
+            self.assertEqual(params["majorDimension"], "ROWS")
+            self.assertEqual(params["valueRenderOption"], "FORMATTED_VALUE")
+            response = Mock(ok=True, status_code=200)
+            response.json.return_value = {
+                "spreadsheetId": url.split("/")[-2],
+                "valueRanges": [
+                    {"range": r, "values": [[r]]} if r != "Sheet!B1" else {"range": r}
+                    for r in params["ranges"]
+                ],
+            }
+            return response
+
+        reader.session.get.side_effect = respond
+        specs = [
+            RangeSpec("a", "status", "book1", "Sheet!A1", 1, 1),
+            RangeSpec("b", "mail", "book2", "Sheet!B1", 1, 1),
+            RangeSpec("c", "status", "book1", "Sheet!C1", 1, 1),
+        ]
+        expected = {"a": [["Sheet!A1"]], "b": [[""]], "c": [["Sheet!C1"]]}
+        self.assertEqual(reader.read_ranges(specs), expected)
+        self.assertEqual(reader.session.get.call_count, 2)
+        reader.session.get.reset_mock()
+        with patch("sheets_source.RANGE_QUERY_BUDGET", 20):
+            self.assertEqual(reader.read_ranges(specs), expected)
+        self.assertEqual(reader.session.get.call_count, 3)
+
+    def test_invalid_or_partial_batch_is_rejected(self):
+        reader = SheetsReader.__new__(SheetsReader)
+        reader.session = Mock()
+        response = reader.session.get.return_value
+        spec = RangeSpec("a", "status", "book", "Sheet!A1", 1, 1)
+        for book, entries in [
+            ("wrong", [{"range": "Sheet!A1"}]),
+            ("book", []),
+            ("book", [{}, {}]),
+            ("book", [{"range": "Sheet!A1", "majorDimension": "COLUMNS"}]),
+            ("book", [{"range": "Sheet!A1", "values": [["ok"], ["extra"]]}]),
+            ("book", [{"range": "Sheet!A1", "values": "invalid"}]),
+        ]:
+            with self.subTest(entries=entries, book=book), self.assertRaises(IngestError):
+                response.json.return_value = {"spreadsheetId": book, "valueRanges": entries}
+                reader.read_ranges([spec])
 
     def test_partial_mail_section_is_rejected(self):
         sections = [{"key": "main", "label": "Основные", "first_row": 5, "minimum_rows": 1}]

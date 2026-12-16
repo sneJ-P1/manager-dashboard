@@ -16,7 +16,9 @@ from email.utils import format_datetime, make_msgid
 from pathlib import Path
 from typing import Any
 
-from report_data import ReportData, ReportError, db_connect, load_report_data, load_report_readiness
+from report_data import (
+    ReportData, ReportError, db_connect, load_report_data, load_report_readiness, validate_readiness,
+)
 from report_pdf import TZ, build_pdf, format_msk
 
 
@@ -252,12 +254,7 @@ def check_report_readiness() -> int:
         if mode == "smtp":
             _smtp_settings()
         readiness = load_report_readiness()
-        if not readiness["sources_fresh"]:
-            raise ReportError("report_sources_not_fresh")
-        if readiness["Изменились после публикации"] > 0:
-            raise ReportError("report_data_changed_since_publication")
-        if not readiness["snapshot_published"] or not readiness["object_count"]:
-            raise ReportError("report_week_not_ready")
+        validate_readiness(readiness)
         revision = readiness["revision"]
         status = "simulated" if mode == "simulated" else "ready"
         print(f"report_preflight status={status} week={report_week} revision={revision}")
@@ -335,12 +332,14 @@ def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
         if mode == "smtp":
             _smtp_settings()
         summary_fields = _summary_fields()
-        if sample:
-            report_week = None
-        elif report_week is None:
-            today = datetime.now(TZ).date()
-            report_week = today - timedelta(days=today.weekday())
-        data = load_report_data(report_week)
+        today = started_at.date()
+        current_week = today - timedelta(days=today.weekday())
+        report_week = None if sample else report_week or current_week
+        # The timer's earlier preflight is not a guarantee: a poll or rollback
+        # can intervene. Check again in the same snapshot used for the PDF.
+        data = load_report_data(
+            report_week, require_ready=mode == "smtp" and report_week == current_week
+        )
         is_simulated = mode == "simulated"
         if sample:
             base_name = "sample-weekly-object-report"

@@ -11,7 +11,7 @@ from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import requests
 from google.auth.exceptions import TransportError
@@ -21,6 +21,8 @@ from google.oauth2 import service_account
 
 LOG = logging.getLogger("dashboard_ingest")
 GOOGLE_TIMEOUT = (12, 25)
+# Keep space for the endpoint and fixed options under an 8 KiB request-line budget.
+RANGE_QUERY_BUDGET = 6000
 GOOGLE_RETRY_STATUSES = {429, 500, 502, 503, 504}
 GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets.readonly",
@@ -167,7 +169,7 @@ class SheetsReader:
         stat = key_file.stat()
         self.session = google_session(key_file, (stat.st_ino, stat.st_mtime_ns))
 
-    def _get(self, url: str, params: dict[str, str]) -> requests.Response:
+    def _get(self, url: str, params: dict[str, str | list[str]]) -> requests.Response:
         for delay in (1, 2):
             try:
                 response = self.session.get(url, params=params, timeout=GOOGLE_TIMEOUT)
@@ -179,12 +181,30 @@ class SheetsReader:
             time.sleep(delay)
         return self.session.get(url, params=params, timeout=GOOGLE_TIMEOUT)
 
-    def read(self, spec: RangeSpec) -> list[list[str]]:
-        url = (
-            "https://sheets.googleapis.com/v4/spreadsheets/"
-            f"{quote(spec.spreadsheet_id, safe='')}/values/{quote(spec.range_a1, safe='')}"
-        )
+    def read_ranges(self, specs: list[RangeSpec]) -> dict[str, list[list[str]]]:
+        by_book: dict[str, list[RangeSpec]] = {}
+        for spec in specs:
+            by_book.setdefault(spec.spreadsheet_id, []).append(spec)
+
+        values = {}
+        for book, book_specs in by_book.items():
+            batch: list[RangeSpec] = []
+            size = 0
+            for spec in book_specs:
+                length = len(urlencode({"ranges": spec.range_a1})) + 1
+                if batch and size + length > RANGE_QUERY_BUDGET:
+                    values.update(self._read_batch(book, batch))
+                    batch, size = [], 0
+                batch.append(spec)
+                size += length
+            values.update(self._read_batch(book, batch))
+        return values
+
+    def _read_batch(self, book: str, specs: list[RangeSpec]) -> dict[str, list[list[str]]]:
+        url = f"https://sheets.googleapis.com/v4/spreadsheets/{quote(book, safe='')}/values:batchGet"
         params = {
+            "ranges": [spec.range_a1 for spec in specs],
+            "majorDimension": "ROWS",
             "valueRenderOption": "FORMATTED_VALUE",
             "dateTimeRenderOption": "FORMATTED_STRING",
         }
@@ -198,12 +218,29 @@ class SheetsReader:
             payload = response.json()
         except ValueError as exc:
             raise IngestError("google_invalid_json") from exc
-        if not isinstance(payload, dict) or "error" in payload:
+        if not isinstance(payload, dict) or "error" in payload or payload.get("spreadsheetId") != book:
             raise IngestError("google_invalid_response")
-        values = payload.get("values", [])
-        if not isinstance(values, list):
-            raise IngestError("google_invalid_values")
-        return pad_values(values, spec.rows, spec.columns)
+        ranges = payload.get("valueRanges")
+        if not isinstance(ranges, list) or len(ranges) != len(specs):
+            raise IngestError("google_invalid_response")
+
+        # batchGet returns one ValueRange per requested range in request order.
+        # An empty range may omit values, but not the ValueRange itself.
+        result = {}
+        for spec, entry in zip(specs, ranges):
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("range"), str)
+                or not entry["range"].strip()
+                or entry.get("majorDimension", "ROWS") != "ROWS"
+                or "error" in entry
+            ):
+                raise IngestError("google_invalid_response")
+            values = entry.get("values", [])
+            if not isinstance(values, list):
+                raise IngestError("google_invalid_values")
+            result[spec.key] = pad_values(values, spec.rows, spec.columns)
+        return result
 
     def modified_at(self, spreadsheet_id: str) -> datetime | None:
         url = f"https://www.googleapis.com/drive/v3/files/{quote(spreadsheet_id, safe='')}"
@@ -354,7 +391,7 @@ def load_source(
     list[dict[str, Any]],
     dict[str, datetime | None],
 ]:
-    values = {spec.key: reader.read(spec) for spec in specs}
+    values = reader.read_ranges(specs)
     headers = [value.strip().casefold() for value in values["mail.headers"][0]]
     if headers != EXPECTED_MAIL_HEADERS or values["mail.current_header"][0][0].strip().casefold() != "объект":
         raise IngestError("mail_register_header_mismatch")
@@ -366,8 +403,6 @@ def load_source(
         objects.append(item)
     mail_records = normalize_mail_records(values, objects, layout["mail"]["sections"])
     source_ids = {spec.source_key: spec.spreadsheet_id for spec in specs}
-    modified_times = {
-        source_key: reader.modified_at(spreadsheet_id)
-        for source_key, spreadsheet_id in source_ids.items()
-    }
+    by_book = {book: reader.modified_at(book) for book in dict.fromkeys(source_ids.values())}
+    modified_times = {key: by_book[book] for key, book in source_ids.items()}
     return values, objects, mail_records, modified_times

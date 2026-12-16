@@ -4,10 +4,10 @@ import json
 import logging
 import uuid
 from datetime import date, datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 import psycopg2
-from psycopg2.extras import Json
+from psycopg2.extras import Json, execute_values
 
 from pipeline_db import ADVISORY_LOCK_ID, db_connect
 from sheets_source import (
@@ -25,6 +25,11 @@ from sheets_source import (
 LOG = logging.getLogger("dashboard_ingest")
 
 
+class MailDelta(NamedTuple):
+    changed: list[tuple]
+    removed_ids: list[str]
+
+
 def validate_replacement(
     cursor: psycopg2.extensions.cursor,
     objects: list[dict[str, Any]],
@@ -32,7 +37,7 @@ def validate_replacement(
     content_hash: str,
     confirmed_hash: str | None,
     run_id: uuid.UUID,
-) -> None:
+) -> MailDelta:
     cursor.execute("SELECT object_id FROM object_current")
     if {row[0] for row in cursor} - {item["object_id"] for item in objects}:
         raise IngestError("source_object_missing")
@@ -47,21 +52,34 @@ def validate_replacement(
             incoming_blocks.add(key)
             block["block_key"] = existing_blocks.get(key, block["block_key"])
 
-    cursor.execute("SELECT object_id, direction, number, mail_id FROM mail_current")
+    cursor.execute(
+        """
+        SELECT mail_id, object_id, direction, number, mail_date, sender, recipient,
+               content, control_deadline, status_comment, source_section, position
+        FROM mail_current
+        """
+    )
+    columns = [column.name for column in cursor.description]
     existing_mail = {}
-    for object_id, direction, number, mail_id in cursor:
+    for row in cursor:
+        object_id, direction, number = row[1:4]
         key = (object_id, direction, number.strip().casefold())
         if key in existing_mail:
             raise IngestError("existing_mail_identity_ambiguous")
-        existing_mail[key] = mail_id
-    incoming_mail = set()
+        existing_mail[key] = row
+
+    changed = []
     for record in mail:
         key = (record["object_id"], record["direction"], record["number"].casefold())
-        incoming_mail.add(key)
-        record["mail_id"] = existing_mail.get(key, record["mail_id"])
+        previous = existing_mail.pop(key, None)
+        if previous is not None:
+            record["mail_id"] = previous[0]
+        incoming = tuple(record[column] for column in columns)
+        if incoming != previous:
+            changed.append(incoming)
 
     missing_blocks = len(existing_blocks.keys() - incoming_blocks)
-    missing_mail = len(existing_mail.keys() - incoming_mail)
+    missing_mail = len(existing_mail)
     if missing_blocks or missing_mail:
         if confirmed_hash != content_hash:
             LOG.warning(
@@ -70,6 +88,7 @@ def validate_replacement(
             )
             raise IngestError("source_removal_requires_confirmation")
         LOG.info("source_removal_confirmed run_id=%s blocks=%d mail=%d", run_id, missing_blocks, missing_mail)
+    return MailDelta(changed, [row[0] for row in existing_mail.values()])
 
 
 def json_value(value: Any) -> Json:
@@ -82,6 +101,7 @@ def update_source_state(
     cursor: psycopg2.extensions.cursor,
     source_key: str,
     content_hash: str,
+    layout_hash: str,
     source_modified_at: datetime | None,
     run_id: uuid.UUID,
     now: datetime,
@@ -96,6 +116,8 @@ def update_source_state(
             source_modified_at = EXCLUDED.source_modified_at,
             last_change_observed_at = CASE
                 WHEN source_state.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                  OR (SELECT source_layout_hash FROM source_ingest_run
+                      WHERE run_id = source_state.last_run_id) IS DISTINCT FROM %s
                 THEN EXCLUDED.last_change_observed_at
                 ELSE source_state.last_change_observed_at
             END,
@@ -103,7 +125,7 @@ def update_source_state(
             last_success_at = EXCLUDED.last_success_at,
             last_run_id = EXCLUDED.last_run_id
         """,
-        (source_key, content_hash, source_modified_at, now, now, str(run_id)),
+        (source_key, content_hash, source_modified_at, now, now, str(run_id), layout_hash),
     )
 
 
@@ -124,7 +146,11 @@ def update_range(
             source_key = EXCLUDED.source_key,
             spreadsheet_id = EXCLUDED.spreadsheet_id,
             range_a1 = EXCLUDED.range_a1,
-            values_json = EXCLUDED.values_json,
+            values_json = CASE
+                WHEN source_range_current.content_hash IS DISTINCT FROM EXCLUDED.content_hash
+                THEN EXCLUDED.values_json
+                ELSE source_range_current.values_json
+            END,
             last_changed_at = CASE
                 WHEN source_range_current.content_hash IS DISTINCT FROM EXCLUDED.content_hash
                 THEN EXCLUDED.last_changed_at
@@ -138,7 +164,7 @@ def update_range(
             spec.source_key,
             spec.spreadsheet_id,
             spec.range_a1,
-            Json(values, dumps=lambda item: json.dumps(item, ensure_ascii=False)),
+            json_value(values),
             content_hash,
             now,
             now,
@@ -153,25 +179,20 @@ def update_object(
     now: datetime,
 ) -> None:
     cursor.execute(
-        "SELECT source_hash, source_sheet FROM object_current WHERE object_id = %s FOR UPDATE",
-        (item["object_id"],),
-    )
-    old_hash_row = cursor.fetchone()
-    if old_hash_row == (item["source_hash"], item["source_sheet"]):
-        return
-
-    cursor.execute(
         """
-        SELECT title, topic_status, short_status, basis, description, as_of_date
-        FROM object_current WHERE object_id = %s
+        SELECT source_hash, source_sheet, title, topic_status, short_status,
+               basis, description, as_of_date
+        FROM object_current WHERE object_id = %s FOR UPDATE
         """,
         (item["object_id"],),
     )
     previous = cursor.fetchone()
+    if previous and previous[:2] == (item["source_hash"], item["source_sheet"]):
+        return
     fields = ["title", "topic_status", "short_status", "basis", "description", "as_of_date"]
     current_values = [item[field] for field in fields]
     if previous:
-        for field, before, after in zip(fields, previous, current_values):
+        for field, before, after in zip(fields, previous[2:], current_values):
             before_value = before.isoformat() if isinstance(before, date) else before
             after_value = after.isoformat() if isinstance(after, date) else after
             if before_value != after_value:
@@ -223,7 +244,7 @@ def update_object(
             item["source_key"],
             item["source_sheet"],
             item["source_hash"],
-            Json(item["raw_rows"], dumps=lambda value: json.dumps(value, ensure_ascii=False)),
+            json_value(item["raw_rows"]),
             now,
         ),
     )
@@ -257,49 +278,48 @@ def update_object(
                 ),
             )
     cursor.execute("DELETE FROM status_block_current WHERE object_id = %s", (item["object_id"],))
-    for block in item["blocks"]:
-        cursor.execute(
-            """
-            INSERT INTO status_block_current
-                (object_id, block_key, label, value, position, raw_row, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            """,
-            (
-                item["object_id"],
-                block["block_key"],
-                block["label"],
-                block["value"],
-                block["position"],
-                Json(block["raw_row"], dumps=lambda value: json.dumps(value, ensure_ascii=False)),
-                now,
-            ),
-        )
+    execute_values(
+        cursor,
+        """
+        INSERT INTO status_block_current
+            (object_id, block_key, label, value, position, raw_row, updated_at)
+        VALUES %s
+        """,
+        [
+            (item["object_id"], block["block_key"], block["label"], block["value"],
+             block["position"], json_value(block["raw_row"]), now)
+            for block in item["blocks"]
+        ],
+    )
 
 
-def replace_mail_current(
-    cursor: psycopg2.extensions.cursor,
-    records: list[dict[str, Any]],
-    now: datetime,
-) -> None:
-    cursor.execute("DELETE FROM mail_current")
-    if not records:
+def apply_mail_delta(cursor: psycopg2.extensions.cursor, delta: MailDelta, now: datetime) -> None:
+    if delta.removed_ids:
+        cursor.execute("DELETE FROM mail_current WHERE mail_id = ANY(%s)", (delta.removed_ids,))
+    if not delta.changed:
         return
-    cursor.executemany(
+    execute_values(
+        cursor,
         """
         INSERT INTO mail_current
             (mail_id, object_id, direction, number, mail_date, sender, recipient,
              content, control_deadline, status_comment, source_section, position, updated_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES %s
+        ON CONFLICT (mail_id) DO UPDATE SET
+            object_id = EXCLUDED.object_id,
+            direction = EXCLUDED.direction,
+            number = EXCLUDED.number,
+            mail_date = EXCLUDED.mail_date,
+            sender = EXCLUDED.sender,
+            recipient = EXCLUDED.recipient,
+            content = EXCLUDED.content,
+            control_deadline = EXCLUDED.control_deadline,
+            status_comment = EXCLUDED.status_comment,
+            source_section = EXCLUDED.source_section,
+            position = EXCLUDED.position,
+            updated_at = EXCLUDED.updated_at
         """,
-        [
-            (
-                item["mail_id"], item["object_id"], item["direction"], item["number"],
-                item["mail_date"], item["sender"], item["recipient"], item["content"],
-                item["control_deadline"], item["status_comment"], item["source_section"],
-                item["position"], now,
-            )
-            for item in records
-        ],
+        [(*row, now) for row in delta.changed],
     )
 
 
@@ -352,12 +372,15 @@ def sync_once(confirmed_hash: str | None = None) -> bool:
             })
             with conn:
                 with conn.cursor() as cursor:
-                    validate_replacement(cursor, objects, mail_records, overall_hash, confirmed_hash, run_id)
+                    mail_delta = validate_replacement(
+                        cursor, objects, mail_records, overall_hash, confirmed_hash, run_id
+                    )
                     for source_key, source_hash in source_hashes.items():
                         update_source_state(
                             cursor,
                             source_key,
                             source_hash,
+                            layout_hash,
                             modified_times.get(source_key),
                             run_id,
                             now,
@@ -370,7 +393,7 @@ def sync_once(confirmed_hash: str | None = None) -> bool:
                     )
                     for item in objects:
                         update_object(cursor, item, run_id, now)
-                    replace_mail_current(cursor, mail_records, now)
+                    apply_mail_delta(cursor, mail_delta, now)
                     cursor.execute(
                         """
                         UPDATE source_ingest_run

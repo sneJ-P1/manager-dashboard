@@ -1,0 +1,193 @@
+"""Offline regression checks for the Superset REST payloads; no credentials required."""
+
+import json
+import unittest
+from unittest.mock import Mock, call, patch
+
+import provision_dashboard as provision
+
+
+# Assert the product contract independently of the declaration order and server IDs.
+EXPECTED = {
+    "portfolio-overview": {
+        "Объекты, требующие внимания": "v_manager_attention_current",
+        "Статусы объектов": "v_manager_object_current",
+        "Изменения на объектах": "v_manager_object_changes",
+        "Свежесть данных": "v_manager_source_health",
+    },
+    "portfolio-history": {
+        "Отчёты за прошлые недели": "v_manager_published_weeks",
+        "Объекты за выбранную неделю": "v_manager_object_by_week",
+        "Подробности по объектам за неделю": "v_manager_status_block_by_week",
+    },
+    "object-detail": {
+        "Сводка по объекту": "v_manager_object_detail_by_week",
+        "Рабочие блоки объекта": "v_manager_status_detail_by_week",
+        "Что изменилось на объекте": "v_manager_object_changes_by_week",
+        "Письма и документы": "v_manager_mail_detail_by_week",
+    },
+    "portfolio-updates": {"История проверок таблиц": "v_manager_ingest_log"},
+    "portfolio-logs": {
+        "Готовность отчёта": "v_report_readiness",
+        "Свежесть источников": "v_source_health",
+        "Журнал проблем загрузки": "v_ingest_log",
+        "История отчётной почты": "v_report_operation_log",
+    },
+}
+
+
+class ProvisionTests(unittest.TestCase):
+    def setUp(self):
+        self.api = Mock()
+        self.ids = {table: i for i, table in enumerate(reversed(provision.DATASET_COLUMNS), 100)}
+
+    def test_chart_columns_roles_and_filter_scope(self):
+        self.api.request.side_effect = ({"id": i} for i in range(41, 57))
+        groups = provision.provision_charts(self.api, [], self.ids)
+        charts = {i: c.kwargs["json"] for i, c in enumerate(self.api.request.call_args_list, 41)}
+        self.assertEqual(len(charts), 16)
+        payloads = provision.dashboard_payloads(groups, self.ids, 7, 9)
+        self.assertEqual({p["slug"] for p in payloads}, set(EXPECTED))
+        for dashboard in payloads:
+            slug = dashboard["slug"]
+            self.assertEqual(dashboard["roles"], [9 if slug == "portfolio-logs" else 7])
+            layout = json.loads(dashboard["position_json"])
+            chart_ids = [v["meta"]["chartId"] for v in layout.values() if v["type"] == "CHART"]
+            self.assertEqual([charts[i]["slice_name"] for i in chart_ids], list(EXPECTED[slug]))
+            for i in chart_ids:
+                payload = charts[i]
+                table = EXPECTED[slug][payload["slice_name"]]
+                self.assertEqual(payload["datasource_id"], self.ids[table])
+                params = json.loads(payload["params"])
+                self.assertEqual(params["datasource"], f"{self.ids[table]}__table")
+                columns = params["all_columns"]
+                self.assertTrue(columns)
+                self.assertLessEqual(set(columns), set(provision.DATASET_COLUMNS[table]))
+                for rule in params["conditional_formatting"]:
+                    self.assertIn(rule["column"], columns)
+                if table == "v_manager_source_health":
+                    self.assertEqual(columns, [
+                        "Источник", "Последнее изменение", "Последняя проверка",
+                        "Состояние загрузки", "История проверки",
+                    ])
+                if table == "v_manager_ingest_log":
+                    self.assertEqual(columns, [
+                        "Начало проверки", "Завершение проверки", "Что проверялось",
+                        "Результат", "Пояснение",
+                    ])
+
+            filters = json.loads(dashboard["json_metadata"])["native_filter_configuration"]
+            for native_filter in filters:
+                included = set(chart_ids) - set(native_filter["scope"]["excluded"])
+                self.assertEqual(
+                    {charts[i]["datasource_id"] for i in included},
+                    {target["datasetId"] for target in native_filter["targets"]},
+                )
+                if slug == "portfolio-logs":
+                    self.assertEqual(included, {groups[slug]["v_ingest_log"]})
+
+    def test_dataset_reuse_checks_database_and_ignores_virtual_datasets(self):
+        table = "v_source_health"
+        base = {"schema": "public", "table_name": table, "database": {"id": 5}}
+        catalog = [
+            {**base, "id": 1, "database": {"id": 9}},
+            {**base, "id": 2, "sql": "SELECT 1"},
+            {**base, "id": 3},
+        ]
+        self.api.request.side_effect = [
+            {"count": 3, "result": catalog}, {}, {"result": {"columns": []}},
+        ]
+        with patch.object(provision, "DATASET_COLUMNS", {table: ["is_stale"]}):
+            with self.assertRaisesRegex(RuntimeError, "dataset_columns_mismatch_v_source_health"):
+                provision.provision_datasets(self.api, 5)
+        self.assertEqual(self.api.request.call_args_list[1], call("PUT", "/api/v1/dataset/3/refresh", json={}))
+
+    def test_chart_uses_matching_dataset_and_migrates_an_alias_in_place(self):
+        table = "v_manager_source_health"
+        spec = ("Свежесть данных", table, None, "Описание", {})
+        catalog = [
+            {"id": 10, "slice_name": spec[0], "datasource_type": "table", "datasource_id": 1},
+            {"id": 20, "slice_name": "Обновление данных", "datasource_type": "table",
+             "datasource_id": self.ids[table]},
+        ]
+        with patch.object(provision, "chart_specs", return_value={"example": [spec]}):
+            groups = provision.provision_charts(self.api, catalog, self.ids)
+        self.assertEqual(groups, {"example": {table: 20}})
+        self.assertEqual(self.api.request.call_args.args, ("PUT", "/api/v1/chart/20"))
+
+    def test_reconcile_preserves_external_links_and_skips_unchanged_ones(self):
+        charts = [
+            {"id": 41, "dashboards": [{"id": 3}, {"id": 11}]},
+            {"id": 42, "dashboards": [{"id": 5}, {"id": 11}]},
+            {"id": 43, "dashboards": [{"id": 11}]},
+        ]
+        groups = {"overview": {"current": 41, "health": 42}}
+        provision.sync_chart_links(self.api, charts, groups, {"overview": 5, "old": 3})
+        self.api.request.assert_called_once_with("PUT", "/api/v1/chart/41", json={"dashboards": [5, 11]})
+
+    def test_invalid_chart_spec_fails_instead_of_silently_overwriting(self):
+        table = "v_manager_source_health"
+        spec = ("Свежесть данных", table, None, "Описание", {})
+        bad_column = ("Свежесть данных", table, ["report_week"], "Описание", {})
+        for specs, reason in (([bad_column], "chart_columns_mismatch"),
+                              ([spec, spec], "duplicate_chart_table")):
+            with self.subTest(reason=reason):
+                self.api.request.return_value = {"id": 41}
+                with patch.object(provision, "chart_specs", return_value={"example": specs}):
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        provision.provision_charts(self.api, [], self.ids)
+
+    def test_repeat_run_reads_each_catalog_once_without_recreating_objects(self):
+        dashboards = [{"id": i, "slug": slug} for i, slug in enumerate(EXPECTED, 1)]
+        charts = []
+        for dashboard in dashboards:
+            for name, table in EXPECTED[dashboard["slug"]].items():
+                charts.append({
+                    "id": 40 + len(charts), "slice_name": name,
+                    "datasource_id": self.ids[table], "datasource_type": "table",
+                    "dashboards": [{"id": dashboard["id"]}],
+                })
+        catalogs = {
+            "/api/v1/database/": [{"database_name": "Dashboard Data", "id": 42}],
+            "/api/v1/security/roles/": [{"name": "Gamma", "id": 7}, {"name": "DashboardOperator", "id": 9}],
+            "/api/v1/chart/": charts,
+            "/api/v1/dashboard/": dashboards,
+        }
+
+        def request(method, path, **kwargs):
+            if method == "GET":
+                return {"count": len(catalogs[path]), "result": catalogs[path]}
+            self.assertEqual(method, "PUT")
+            self.assertNotIn("dashboards", kwargs["json"])
+            return {}
+
+        self.api.request.side_effect = request
+        with (
+            patch.object(provision, "SupersetAPI", return_value=self.api),
+            patch.object(provision, "provision_datasets", return_value=self.ids),
+            patch.object(provision, "grant_operator_log_dataset_access"),
+            patch("builtins.print") as output,
+        ):
+            provision.main()
+        reads = [c.args[1] for c in self.api.request.call_args_list if c.args[0] == "GET"]
+        self.assertCountEqual(reads, catalogs)
+        self.assertIn("detail=3 datasets=23 charts=16", output.call_args.args[0])
+
+    def test_role_post_preserves_existing_permissions(self):
+        resources = [
+            {"id": i, "permission": {"name": "datasource_access"},
+             "view_menu": {"name": f"[Dashboard Data].[{table}](id:{self.ids[table]})"}}
+            for i, table in enumerate(provision.OPERATOR_TABLES, 10)
+        ]
+        self.api.request.side_effect = [
+            {"count": len(resources), "result": resources}, {"result": [{"id": 10}, {"id": 99}]}, {},
+        ]
+        provision.grant_operator_log_dataset_access(self.api, 7, "Dashboard Data", self.ids)
+        self.api.request.assert_called_with(
+            "POST", "/api/v1/security/roles/7/permissions",
+            json={"permission_view_menu_ids": [10, 11, 12, 13, 99]},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

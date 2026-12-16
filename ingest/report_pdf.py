@@ -213,8 +213,8 @@ def build_pdf(
     )
     attention = sum(
         1 for item in data.objects
-        if "требует внимания" in str(item.get("topic_status") or "").casefold()
-        and "не требует внимания" not in str(item.get("topic_status") or "").casefold()
+        # Match v_attention_current: only the explicit status, not a substring.
+        if str(item.get("topic_status") or "").strip(" ").lower() == "требует внимания"
     )
     kpi_data = [[
         Paragraph(str(len(data.objects)), styles["kpi_value"]),
