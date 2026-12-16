@@ -34,7 +34,7 @@ podman-compose --profile backup run --rm postgres-backup check
 
 **Только на изолированном узле без рабочей установки, таймеров и исходящего SMTP.** Нужны доверенные дампы: [pg_restore](https://www.postgresql.org/docs/16/app-pgrestore.html) исполняет содержимое архива с полномочиями восстанавливающей роли. Не используйте тот же каталог и bind-монты `:Z` двух проектов на одном хосте: SELinux может перемаркировать файлы.
 
-1. Разверните [совместимую версию](installation.md) в отдельном каталоге. Верните конфигурацию и пароль Restic, проверьте имя узла и путь к **копии** репозитория. Доступ на запись нужен для блокировок Restic. Укажите отдельный пустой `REPORT_OUTPUT_PATH`, `REPORT_DELIVERY_MODE=simulated` и `SUPERSET_BOOTSTRAP_LOCAL_USERS=false`. Не переносите в репетицию SMTP-пароль и ключ Google.
+1. Разверните [совместимую версию](installation.md) в отдельном каталоге. Верните конфигурацию и пароль Restic, проверьте имя узла и путь к **копии** репозитория. Доступ на запись нужен для блокировок Restic. Укажите отдельный пустой `REPORT_OUTPUT_PATH`, `REPORT_DELIVERY_MODE=simulated` и `SUPERSET_BOOTSTRAP_LOCAL_USERS=false`. Не переносите в репетицию SMTP-пароль и ключ Google. Не включайте SMTP после реального восстановления, пока не сверите сохранённый YAML, разрешённые домены, резерв слотов в `report_schedule_slot` и события relay после времени последнего восстановленного снимка.
 2. Убедитесь, что доступны совместимые образы. При необходимости соберите их на этом узле до отключения сети: `podman-compose build superset ingester` и `podman-compose --profile backup build postgres-backup`. В каталоге поставки посмотрите список снимков. Команда не запускает PostgreSQL.
 
 ```sh

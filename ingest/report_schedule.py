@@ -12,7 +12,8 @@ import yaml
 
 from report import (
     SUMMARY_FIELD_OPTIONS, _build_email, _configured_address, _parse_address,
-    _record_operation, _smtp_send, _smtp_settings, _write_private, scheduled_delivery_enabled,
+    _recipient_domains, _record_operation, _require_recipient_domain, _smtp_send,
+    _smtp_settings, _write_private, scheduled_delivery_enabled,
 )
 from report_data import ReportData, ReportError, db_connect, load_report_data
 from report_pdf import TZ, build_pdf
@@ -55,6 +56,7 @@ def _text_list(value, *, empty=False) -> tuple[str, ...]:
 
 
 def load_jobs(path: Path, *, smtp: bool = False) -> list[Job]:
+    domains = _recipient_domains() if smtp else frozenset()
     try:
         with path.open("rb") as stream:
             raw = stream.read(65537)
@@ -94,15 +96,22 @@ def load_jobs(path: Path, *, smtp: bool = False) -> list[Job]:
             if len({addr.casefold() for addr in recipients}) != len(recipients):
                 raise ValueError
             fields = _text_list(item.get("summary_fields", list(SUMMARY_FIELD_OPTIONS)))
-            jobs.append(Job(
+            job = Job(
                 job_id, name.strip(), item["enabled"], DAYS.index(item["day"]),
                 time.fromisoformat(item["time"]), item["period"], recipients,
                 _text_list(item["object_ids"]) if "object_ids" in item else (),
                 tuple((SUMMARY_FIELD_OPTIONS[key], key) for key in fields),
-            ))
-            seen.add(job_id)
+            )
         except (ValueError, KeyError, ReportError) as exc:
             raise ReportError(f"report_schedule_invalid_job_{index}") from exc
+        if smtp and job.enabled:
+            for recipient in job.recipients:
+                try:
+                    _require_recipient_domain(recipient, domains)
+                except ReportError as exc:
+                    raise ReportError(f"{exc.code}_job_{index}") from exc
+        jobs.append(job)
+        seen.add(job_id)
     return jobs
 
 
@@ -192,12 +201,16 @@ def _deliver(job: Job, slot: datetime | None, data: ReportData, root: Path, *, l
         raise
 
     failed = False
+    # A slow database commit can cross the cutoff after the pre-claim check.
+    # Keep the claim and archive for audit, but do not start a new SMTP batch.
+    late_claim = live and slot is not None and datetime.now(TZ) >= slot + WINDOW
+    smtp_attempted = live and not late_claim
     for index, message in enumerate(messages, 1):
         started = datetime.now(TZ)
         accepted = False
         unknown = False
-        error = None
-        if live:
+        error = "report_schedule_window_expired_after_claim" if late_claim else None
+        if smtp_attempted:
             try:
                 _smtp_send(message)
                 accepted = True
@@ -208,17 +221,18 @@ def _deliver(job: Job, slot: datetime | None, data: ReportData, root: Path, *, l
         failed |= error is not None
         completed = datetime.now(TZ)
         status = "delivery_unknown" if unknown else "failed" if error else "accepted_by_relay" if live else "simulated"
-        _record_operation(root, {
+        audit_copies = _record_operation(root, {
             "timestamp": completed.isoformat(), "run_id": str(uuid.uuid4()), "batch_id": batch_id,
             "operation": "report_delivery", "status": status,
             "schedule_id": job.id, "scheduled_for": slot.isoformat() if slot else None,
             "recipient": str(message["To"]), "recipient_index": index, "message_id": str(message["Message-ID"]),
             "started_at": started.isoformat(), "completed_at": completed.isoformat(),
             "report_week": data.report_week.isoformat(), "revision": data.revision,
-            "smtp_attempted": live, "smtp_accepted": None if unknown else accepted,
+            "smtp_attempted": smtp_attempted, "smtp_accepted": None if unknown else accepted,
             "delivery_confirmed": False, "error_code": error,
             "pdf": str(pdf), "email": str(archive / f"{index}.eml"), "pages": pages,
         })
+        failed |= smtp_attempted and audit_copies == 0
         LOG.info("report_schedule_delivery schedule_id=%s batch_id=%s recipient=%s status=%s error=%s",
                  job.id, batch_id, index, status, error)
     if not live:
