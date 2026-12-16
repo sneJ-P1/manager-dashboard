@@ -30,7 +30,8 @@ for ((i=0; i<60; i++)); do
     sleep 1
 done
 podman exec "$cid" psql -v ON_ERROR_STOP=1 -U postgres -d dashboard_data -f /migrations/016-report-readiness.sql
+podman exec "$cid" psql -v ON_ERROR_STOP=1 -U postgres -d dashboard_data -f /migrations/018-report-schedules.sql
 podman run --pull=never --rm --network "container:$cid" -e PIPELINE_TEST_DB=isolated \
     -v "$stage/app:/app:ro,Z" --workdir /app --entrypoint python \
     "${INGEST_TEST_IMAGE:-localhost/manager-dashboard_ingester:latest}" \
-    -m unittest -bv test_sheets_source test_report_delivery pipeline_integration
+    -m unittest -bv test_sheets_source test_report_delivery test_report_schedule pipeline_integration

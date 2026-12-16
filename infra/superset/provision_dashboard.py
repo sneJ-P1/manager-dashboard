@@ -258,6 +258,7 @@ DATASET_COLUMNS = {
     "v_report_operation_log": [
         "run_id", "operation", "status", "started_at", "completed_at", "report_week", "revision",
         "error_code", "smtp_attempted", "smtp_accepted", "message_id", "started_on",
+        "schedule_id", "scheduled_for", "recipient_index",
     ],
     "v_published_weeks": [
         "report_week", "as_of_date", "revision", "published_at", "object_count",
@@ -523,6 +524,7 @@ def chart_specs() -> dict[str, list[ChartSpec]]:
                 [
                     "run_id", "operation", "status", "started_at", "completed_at", "report_week",
                     "revision", "error_code", "smtp_attempted", "smtp_accepted", "message_id",
+                    "schedule_id", "scheduled_for", "recipient_index",
                 ],
                 "Результаты предварительных проверок и попыток отправки PDF-отчётов.",
                 {"include_search": True, "server_pagination": True, "page_length": 20},

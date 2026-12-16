@@ -24,20 +24,31 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
     parser = argparse.ArgumentParser(description="Read approved Google Sheets ranges and publish weekly snapshots")
-    parser.add_argument("command", choices=("once", "serve", "publish", "rollback", "report", "report-check"), nargs="?", default="serve")
+    parser.add_argument("command", choices=("once", "serve", "publish", "rollback", "report", "report-check", "report-dispatch", "report-schedule-check", "report-preview"), nargs="?", default="serve")
     parser.add_argument("--week", type=parse_cli_date)
     parser.add_argument("--as-of-date", type=parse_cli_date)
     parser.add_argument("--sample", action="store_true", help="Build a saved sample from the latest published week; never contact SMTP")
     parser.add_argument("--confirm-removals", help="Confirm the exact input fingerprint reported by a rejected poll")
     parser.add_argument("--revision", type=int)
     parser.add_argument("--reason")
+    parser.add_argument("--job", help="Schedule ID to preview without sending")
     args = parser.parse_args()
+    if args.job is not None and args.command != "report-preview":
+        parser.error("--job is only valid with report-preview")
+    if args.command == "report-preview" and not args.job:
+        parser.error("report-preview requires --job")
     if args.command != "rollback" and (args.revision is not None or args.reason is not None):
         parser.error("--revision and --reason are only valid with rollback")
     if args.confirm_removals is not None and (
         args.command != "once" or not re.fullmatch(r"[a-f0-9]{64}", args.confirm_removals)
     ):
         parser.error("--confirm-removals requires once and a SHA-256 fingerprint")
+    if args.command in {"report-dispatch", "report-schedule-check", "report-preview"}:
+        if args.as_of_date is not None or args.sample or (args.week and args.command != "report-preview"):
+            parser.error("only report-preview accepts --week")
+        from report_schedule import run_cli
+
+        return run_cli(args.command, args.job, args.week)
     if args.command == "once":
         if args.week is not None or args.as_of_date is not None or args.sample:
             parser.error("once accepts only --confirm-removals")

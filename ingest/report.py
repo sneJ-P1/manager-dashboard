@@ -45,6 +45,10 @@ def _configured_address(name: str, *, simulated: bool, demo_address: str) -> str
             raise ReportError(f"{name.casefold()}_not_configured")
         value = demo_address
 
+    return _parse_address(value, simulated=simulated)
+
+
+def _parse_address(value: str, *, simulated: bool) -> str:
     headers = EmailMessage(policy=SMTP)
     try:
         headers["To"] = value
@@ -61,14 +65,17 @@ def _configured_address(name: str, *, simulated: bool, demo_address: str) -> str
     return address.addr_spec
 
 
-def _build_email(data: ReportData, pdf_path: Path, simulated: bool, filename: str) -> EmailMessage:
-    recipient = _configured_address(
+def _build_email(
+    data: ReportData, pdf_path: Path, simulated: bool, filename: str, *,
+    recipient: str | None = None, subject_prefix: str = "Еженедельный отчёт по объектам",
+) -> EmailMessage:
+    recipient = recipient or _configured_address(
         "REPORT_RECIPIENT", simulated=simulated, demo_address="recipient@example.invalid"
     )
     sender = _configured_address(
         "REPORT_SENDER", simulated=simulated, demo_address="manager-dashboard@example.invalid"
     )
-    subject = f"Еженедельный отчёт по объектам — {format_msk(data.report_week)}"
+    subject = f"{subject_prefix} — {format_msk(data.report_week)}"
     if simulated:
         subject = "[ДЕМО] " + subject
     message = EmailMessage(policy=SMTP)
@@ -128,6 +135,10 @@ def _smtp_send(message: EmailMessage) -> None:
         raise ReportError("smtp_sender_refused") from exc
     except (smtplib.SMTPException, OSError, TimeoutError) as exc:
         raise ReportError("smtp_delivery_failed", delivery_uncertain=send_started) from exc
+
+
+def scheduled_delivery_enabled() -> bool:
+    return os.environ.get("REPORT_SCHEDULES_ENABLED", "false").strip().casefold() == "true"
 
 
 def _smtp_settings() -> dict[str, Any]:
@@ -197,12 +208,12 @@ def _append_db_log(record: dict[str, Any]) -> None:
                     INSERT INTO report_operation_run (
                         run_id, operation, status, started_at, completed_at,
                         report_week, revision, error_code, smtp_attempted,
-                        smtp_accepted, message_id
+                        smtp_accepted, message_id, schedule_id, scheduled_for, recipient_index
                     ) VALUES (
                         %(run_id)s, %(operation)s, %(status)s, %(started_at)s,
                         %(completed_at)s, %(report_week)s, %(revision)s,
                         %(error_code)s, %(smtp_attempted)s, %(smtp_accepted)s,
-                        %(message_id)s
+                        %(message_id)s, %(schedule_id)s, %(scheduled_for)s, %(recipient_index)s
                     )
                     """,
                     {
@@ -210,7 +221,7 @@ def _append_db_log(record: dict[str, Any]) -> None:
                         for name in (
                             "run_id", "operation", "status", "started_at", "completed_at",
                             "report_week", "revision", "error_code", "smtp_attempted",
-                            "smtp_accepted", "message_id",
+                            "smtp_accepted", "message_id", "schedule_id", "scheduled_for", "recipient_index",
                         )
                     },
                 )
@@ -252,6 +263,8 @@ def check_report_readiness() -> int:
             "REPORT_SENDER", simulated=mode == "simulated", demo_address="manager-dashboard@example.invalid"
         )
         if mode == "smtp":
+            if scheduled_delivery_enabled():
+                raise ReportError("legacy_report_smtp_disabled_with_schedules")
             _smtp_settings()
         readiness = load_report_readiness()
         validate_readiness(readiness)
@@ -330,6 +343,8 @@ def run_report(report_week: date | None = None, *, sample: bool = False) -> int:
         if mode not in {"simulated", "smtp"}:
             raise ReportError("report_delivery_mode_invalid")
         if mode == "smtp":
+            if scheduled_delivery_enabled():
+                raise ReportError("legacy_report_smtp_disabled_with_schedules")
             _smtp_settings()
         summary_fields = _summary_fields()
         today = started_at.date()
