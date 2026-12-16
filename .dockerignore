@@ -15,6 +15,7 @@ service-account*.json
 *.key
 artifacts/
 docs/
+templates/
 .agents/
 .specify/
 .codex-presentation-work/

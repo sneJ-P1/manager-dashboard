@@ -11,7 +11,7 @@ stage="$(mktemp -d)"
 trap 'rm -r -- "$stage"' EXIT
 
 mkdir -p "$stage/payload" "$stage/rpm/SOURCES" "$stage/deb/DEBIAN"
-git -C "$repo" archive "$revision" .dockerignore .env.example README.md compose.yaml docs infra ingest |
+git -C "$repo" archive "$revision" .dockerignore .env.example README.md compose.yaml docs infra ingest templates |
     tar -x -C "$stage/payload"
 printf '%s\n' "$revision" > "$stage/payload/SOURCE-REVISION"
 tar -C "$stage/payload" -cf "$stage/rpm/SOURCES/manager-dashboard-payload.tar" .

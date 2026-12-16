@@ -317,11 +317,22 @@ DATASET_COLUMNS = {
     ],
 }
 
+TASK_TABLE = "v_manager_task_by_week"
+TASK_COLUMNS = [
+    "report_week", "object_id", "task_id", "mail_id", "Объект", "Поручение",
+    "Ответственный", "Контрольный срок", "Состояние", "Тип", "Начато", "Закрыто",
+    "Примечание", "В портфеле", "Оценка срока",
+]
 
-def provision_datasets(api: SupersetAPI, database_id: int) -> dict[str, int]:
+
+def dataset_columns(*, mtp_v2: bool) -> dict[str, list[str]]:
+    return {**DATASET_COLUMNS, TASK_TABLE: TASK_COLUMNS} if mtp_v2 else DATASET_COLUMNS
+
+
+def provision_datasets(api: SupersetAPI, database_id: int, *, mtp_v2: bool = False) -> dict[str, int]:
     datasets = list_api_items(api, "/api/v1/dataset/")
     dataset_ids: dict[str, int] = {}
-    for table_name, required_columns in DATASET_COLUMNS.items():
+    for table_name, required_columns in dataset_columns(mtp_v2=mtp_v2).items():
         matches = [
             item for item in datasets
             if (item.get("database") or {}).get("id") == database_id
@@ -370,7 +381,7 @@ LEGACY_CHART_NAMES = {
 }
 
 
-def chart_specs() -> dict[str, list[ChartSpec]]:
+def chart_specs(*, mtp_v2: bool) -> dict[str, list[ChartSpec]]:
     status_formatting = [
         {
             "column": "Статус",
@@ -395,7 +406,7 @@ def chart_specs() -> dict[str, list[ChartSpec]]:
             "objectFormatting": "BACKGROUND_COLOR",
         },
     ]
-    return {
+    specs: dict[str, list[ChartSpec]] = {
         "portfolio-overview": [
             (
                 "Объекты, требующие внимания",
@@ -529,6 +540,18 @@ def chart_specs() -> dict[str, list[ChartSpec]]:
             ),
         ],
     }
+    if mtp_v2:
+        specs["object-detail"].append((
+            "Поручения по объекту",
+            TASK_TABLE,
+            [
+                "Поручение", "Ответственный", "Контрольный срок", "Состояние", "Оценка срока",
+                "Тип", "Начато", "Закрыто", "Примечание",
+            ],
+            "Поручения из листа «Контроль» на дату данных выбранной опубликованной недели.",
+            {"page_length": 10},
+        ))
+    return specs
 
 
 def provision_charts(
@@ -540,16 +563,18 @@ def provision_charts(
             key = (int(chart["datasource_id"]), chart["slice_name"])
             by_source.setdefault(key, []).append(int(chart["id"]))
 
+    mtp_v2 = TASK_TABLE in dataset_ids
+    contracts = dataset_columns(mtp_v2=mtp_v2)
     groups = {}
-    for slug, specs in chart_specs().items():
+    for slug, specs in chart_specs(mtp_v2=mtp_v2).items():
         ids: dict[str, int] = {}
         for name, table, columns, description, options in specs:
             if table in ids:
                 raise RuntimeError(f"duplicate_chart_table_{slug}_{table}")
             dataset_id = dataset_ids[table]
             if columns is None:
-                columns = DATASET_COLUMNS[table]
-            if not columns or not set(columns).issubset(DATASET_COLUMNS[table]):
+                columns = contracts[table]
+            if not columns or not set(columns).issubset(contracts[table]):
                 raise RuntimeError(f"chart_columns_mismatch_{table}")
             payload = {
                 "slice_name": name,
@@ -581,12 +606,15 @@ def dashboard_payloads(
     groups: dict[str, dict[str, int]], dataset_ids: dict[str, int],
     manager_role_id: int, operator_role_id: int,
 ) -> list[dict[str, Any]]:
+    mtp_v2 = TASK_TABLE in dataset_ids
+    contracts = dataset_columns(mtp_v2=mtp_v2)
+
     def native_filter(
         slug: str, key: str, name: str, targets: dict[str, str], *, single: bool = False,
         newest_first: bool = False,
     ) -> dict[str, Any]:
         for table, column in targets.items():
-            if table not in groups[slug] or column not in DATASET_COLUMNS[table]:
+            if table not in groups[slug] or column not in contracts[table]:
                 raise RuntimeError(f"filter_target_mismatch_{key}")
         # A same-named column on another chart need not mean the same thing:
         # for example, ingestion and delivery have independent status fields.
@@ -671,10 +699,13 @@ def dashboard_payloads(
     for slug, title in titles.items():
         ids = list(groups[slug].values())
         if slug == detail:
+            note = (
+                "Контрольные сроки и ответственные ведутся в поручениях, отдельно от писем."
+                if mtp_v2 else
+                "Учебные письма синтетические. Вложения и ссылки на исходные документы в учебной таблице не создавались."
+            )
             position = dashboard_layout_with_markdown(
-                ids,
-                "Учебные письма синтетические. Вложения и ссылки на исходные документы в учебной таблице не создавались.",
-                row_heights=[28, 54, 38, 38],
+                ids, note, row_heights=[28, 54, 38, 38, 48],
             )
         else:
             position = dashboard_layout(
@@ -744,6 +775,9 @@ def sync_chart_links(
 
 
 def main() -> None:
+    mode = os.environ.get("SOURCE_FORMAT", "legacy").strip()
+    if mode not in {"legacy", "mtp-v2"}:
+        raise RuntimeError("source_format_invalid")
     api = SupersetAPI()
     api.login()
     databases = list_api_items(api, "/api/v1/database/")
@@ -757,7 +791,7 @@ def main() -> None:
     if "DashboardOperator" not in roles:
         raise RuntimeError("superset_operator_role_missing")
 
-    dataset_ids = provision_datasets(api, int(database["id"]))
+    dataset_ids = provision_datasets(api, int(database["id"]), mtp_v2=mode == "mtp-v2")
     operator_id = roles["DashboardOperator"]
     grant_operator_log_dataset_access(api, operator_id, database["database_name"], dataset_ids)
     charts = list_api_items(api, "/api/v1/chart/")

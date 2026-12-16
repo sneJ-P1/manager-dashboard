@@ -180,3 +180,8 @@ class PipelineTests(unittest.TestCase):
         self.cli(*publish, expected=1)
         self.cli("report", "--week", monday, expected=1)
         self.smtp.assert_called_once()
+
+        with patch.dict(os.environ, {"SOURCE_FORMAT": "mtp-v2", "MTP_SPREADSHEET_ID": "pilot"}):
+            with self.assertLogs("dashboard_ingest", level="ERROR") as logs:
+                self.cli("once", expected=1)
+            self.assertIn("source_format_migration_required", logs.output[0])

@@ -12,7 +12,7 @@ git -C "$repo_root" archive \
     --format=tar.gz \
     --prefix=manager-dashboard/ \
     "$revision" \
-    .dockerignore .gitignore .env.example README.md compose.yaml docs infra ingest \
+    .dockerignore .gitignore .env.example README.md compose.yaml docs infra ingest templates \
     > "$archive"
 (cd "$output_directory" && sha256sum "${archive##*/}" > "${archive##*/}.sha256")
 

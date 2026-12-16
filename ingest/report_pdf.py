@@ -211,11 +211,15 @@ def build_pdf(
             styles["subtitle"],
         )
     )
-    attention = sum(
-        1 for item in data.objects
-        # Match v_attention_current: only the explicit status, not a substring.
-        if str(item.get("topic_status") or "").strip(" ").lower() == "требует внимания"
-    )
+    def requires_attention(item: dict) -> bool:
+        # Match v_attention_current for each contract, never a substring.
+        attrs = item.get("source_attributes") or {}
+        status = item.get("topic_status") or ""
+        if attrs:
+            return attrs.get("active") == "Да" and status == "Нужно решение"
+        return status.strip(" ").lower() == "требует внимания"
+
+    attention = sum(requires_attention(item) for item in data.objects)
     kpi_data = [[
         Paragraph(str(len(data.objects)), styles["kpi_value"]),
         Paragraph(str(attention), styles["kpi_value"]),

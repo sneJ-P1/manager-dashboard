@@ -34,6 +34,12 @@ EXPECTED = {
         "История отчётной почты": "v_report_operation_log",
     },
 }
+TASK_VIEW = "v_manager_task_by_week"
+TASK_CHART = "Поручения по объекту"
+TASK_COLUMNS = [
+    "Поручение", "Ответственный", "Контрольный срок", "Состояние", "Оценка срока",
+    "Тип", "Начато", "Закрыто", "Примечание",
+]
 
 
 class ProvisionTests(unittest.TestCase):
@@ -102,6 +108,56 @@ class ProvisionTests(unittest.TestCase):
                 provision.provision_datasets(self.api, 5)
         self.assertEqual(self.api.request.call_args_list[1], call("PUT", "/api/v1/dataset/3/refresh", json={}))
 
+    def test_task_dataset_is_registered_only_in_mtp_v2(self):
+        # Isolate the opt-in dataset while exercising real API payload logic.
+        columns = [
+            "report_week", "task_id", "object_id", "mail_id", "Объект",
+            "В портфеле", *TASK_COLUMNS,
+        ]
+        with patch.object(provision, "DATASET_COLUMNS", {}):
+            self.api.request.return_value = {"count": 0, "result": []}
+            self.assertEqual(provision.provision_datasets(self.api, 5), {})
+            self.api.request.assert_called_once()
+            self.api.request.reset_mock()
+            self.api.request.side_effect = [
+                {"count": 0, "result": []}, {"id": 88}, {},
+                {"result": {"columns": [{"column_name": name} for name in columns]}},
+            ]
+            self.assertEqual(provision.provision_datasets(self.api, 5, mtp_v2=True), {TASK_VIEW: 88})
+            self.assertEqual(self.api.request.call_args_list[1], call(
+                "POST", "/api/v1/dataset/",
+                json={"database": 5, "schema": "public", "table_name": TASK_VIEW, "normalize_columns": True},
+            ))
+
+    def test_mtp_v2_task_chart_uses_manager_detail_and_both_filters(self):
+        ids = {**self.ids, TASK_VIEW: 88}
+        self.api.request.side_effect = ({"id": i} for i in range(41, 58))
+        groups = provision.provision_charts(self.api, [], ids)
+        self.assertEqual(sum(len(group) for group in groups.values()), 17)
+        task_id = groups["object-detail"][TASK_VIEW]
+        chart = self.api.request.call_args_list[task_id - 41].kwargs["json"]
+        self.assertEqual(chart["slice_name"], TASK_CHART)
+        self.assertEqual(chart["datasource_id"], 88)
+        table = json.loads(chart["params"])
+        self.assertEqual(table["all_columns"], TASK_COLUMNS)
+        self.assertFalse(table["allow_render_html"])
+
+        dashboards = provision.dashboard_payloads(groups, ids, 7, 9)
+        self.assertEqual(len(dashboards), 5)
+        detail = next(dashboard for dashboard in dashboards if dashboard["slug"] == "object-detail")
+        self.assertEqual(detail["roles"], [7])
+        layout = json.loads(detail["position_json"])
+        self.assertEqual(layout[f"CHART-{task_id}"]["meta"]["width"], 12)
+        filters = json.loads(detail["json_metadata"])["native_filter_configuration"]
+        filter_columns = {"NATIVE_FILTER-object": "object_id", "NATIVE_FILTER-report-week": "report_week"}
+        self.assertEqual({f["id"] for f in filters}, set(filter_columns))
+        for native_filter in filters:
+            self.assertNotIn(task_id, native_filter["scope"]["excluded"])
+            self.assertIn(
+                {"datasetId": 88, "column": {"name": filter_columns[native_filter["id"]]}},
+                native_filter["targets"],
+            )
+
     def test_chart_uses_matching_dataset_and_migrates_an_alias_in_place(self):
         table = "v_manager_source_health"
         spec = ("Свежесть данных", table, None, "Описание", {})
@@ -138,13 +194,22 @@ class ProvisionTests(unittest.TestCase):
                         provision.provision_charts(self.api, [], self.ids)
 
     def test_repeat_run_reads_each_catalog_once_without_recreating_objects(self):
-        dashboards = [{"id": i, "slug": slug} for i, slug in enumerate(EXPECTED, 1)]
+        for mtp_v2 in (False, True):
+            with self.subTest(mtp_v2=mtp_v2):
+                self.assert_repeat_run(mtp_v2)
+
+    def assert_repeat_run(self, mtp_v2):
+        expected, ids = EXPECTED, self.ids
+        if mtp_v2:
+            expected = {**expected, "object-detail": {**expected["object-detail"], TASK_CHART: TASK_VIEW}}
+            ids = {**ids, TASK_VIEW: 88}
+        dashboards = [{"id": i, "slug": slug} for i, slug in enumerate(expected, 1)]
         charts = []
         for dashboard in dashboards:
-            for name, table in EXPECTED[dashboard["slug"]].items():
+            for name, table in expected[dashboard["slug"]].items():
                 charts.append({
                     "id": 40 + len(charts), "slice_name": name,
-                    "datasource_id": self.ids[table], "datasource_type": "table",
+                    "datasource_id": ids[table], "datasource_type": "table",
                     "dashboards": [{"id": dashboard["id"]}],
                 })
         catalogs = {
@@ -161,17 +226,23 @@ class ProvisionTests(unittest.TestCase):
             self.assertNotIn("dashboards", kwargs["json"])
             return {}
 
+        self.api.request.reset_mock()
         self.api.request.side_effect = request
         with (
+            patch.dict(provision.os.environ, {"SOURCE_FORMAT": "mtp-v2"} if mtp_v2 else {}, clear=True),
             patch.object(provision, "SupersetAPI", return_value=self.api),
-            patch.object(provision, "provision_datasets", return_value=self.ids),
+            patch.object(provision, "provision_datasets", return_value=ids) as datasets,
             patch.object(provision, "grant_operator_log_dataset_access"),
             patch("builtins.print") as output,
         ):
             provision.main()
+        datasets.assert_called_once_with(self.api, 42, mtp_v2=mtp_v2)
         reads = [c.args[1] for c in self.api.request.call_args_list if c.args[0] == "GET"]
         self.assertCountEqual(reads, catalogs)
-        self.assertIn("detail=3 datasets=23 charts=16", output.call_args.args[0])
+        self.assertIn(
+            "detail=3 datasets=24 charts=17" if mtp_v2 else "detail=3 datasets=23 charts=16",
+            output.call_args.args[0],
+        )
 
     def test_role_post_preserves_existing_permissions(self):
         resources = [

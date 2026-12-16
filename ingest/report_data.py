@@ -52,7 +52,7 @@ def _rows_for_week(
     cursor.execute(
         """
         SELECT object_id, title, topic_status, short_status, basis,
-               description, as_of_date
+               description, as_of_date, source_attributes
         FROM v_object_by_week
         WHERE report_week = %s
         ORDER BY title, object_id

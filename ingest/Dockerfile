@@ -14,6 +14,7 @@ RUN mkdir -p /run/config \
     && touch /run/manager-dashboard-secrets/google-service-account.json /run/config/source-layout.json
 COPY ingest/app.py ingest/pipeline_db.py ingest/polling.py ingest/publication.py \
      ingest/report.py ingest/report_data.py ingest/report_pdf.py ingest/sheets_source.py \
+     ingest/source.py ingest/mtp_source.py ingest/tasks.py \
      ingest/source-layout.json /app/
 
 ENTRYPOINT ["python", "/app/app.py"]

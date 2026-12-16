@@ -10,16 +10,9 @@ import psycopg2
 from psycopg2.extras import Json, execute_values
 
 from pipeline_db import ADVISORY_LOCK_ID, db_connect
-from sheets_source import (
-    IngestError,
-    RangeSpec,
-    SheetsReader,
-    canonical_hash,
-    load_source,
-    normalized_object_title,
-    range_specs,
-    read_layout,
-)
+from sheets_source import IngestError, RangeSpec, SheetsReader, canonical_hash, normalized_object_title
+from source import assert_compatible, format_name, load_source, range_specs, read_layout
+from tasks import apply_tasks
 
 
 LOG = logging.getLogger("dashboard_ingest")
@@ -34,28 +27,39 @@ def validate_replacement(
     cursor: psycopg2.extensions.cursor,
     objects: list[dict[str, Any]],
     mail: list[dict[str, Any]],
+    tasks: list[dict[str, Any]],
+    mode: str,
     content_hash: str,
     confirmed_hash: str | None,
     run_id: uuid.UUID,
-) -> MailDelta:
+) -> tuple[MailDelta, list[str]]:
     cursor.execute("SELECT object_id FROM object_current")
     if {row[0] for row in cursor} - {item["object_id"] for item in objects}:
         raise IngestError("source_object_missing")
 
-    # Keep keys from existing snapshots when the named block or letter is the same.
     cursor.execute("SELECT object_id, block_key, label FROM status_block_current")
-    existing_blocks = {(row[0], normalized_object_title(row[2] or "")): row[1] for row in cursor}
-    incoming_blocks = set()
-    for item in objects:
-        for block in item["blocks"]:
-            key = (item["object_id"], normalized_object_title(block["label"]))
-            incoming_blocks.add(key)
-            block["block_key"] = existing_blocks.get(key, block["block_key"])
+    if mode == "mtp-v2":
+        missing_blocks = len({row[1] for row in cursor} - {
+            block["block_key"] for item in objects for block in item["blocks"]
+        })
+        cursor.execute("SELECT task_id FROM task_current")
+        removed_tasks = sorted({row[0] for row in cursor} - {row["task_id"] for row in tasks})
+    else:
+        # Legacy workbooks have no explicit ID: preserve existing label-based keys.
+        existing_blocks = {(row[0], normalized_object_title(row[2] or "")): row[1] for row in cursor}
+        incoming_blocks = set()
+        for item in objects:
+            for block in item["blocks"]:
+                key = (item["object_id"], normalized_object_title(block["label"]))
+                incoming_blocks.add(key)
+                block["block_key"] = existing_blocks.get(key, block["block_key"])
+        missing_blocks = len(existing_blocks.keys() - incoming_blocks)
+        removed_tasks = []
 
     cursor.execute(
         """
         SELECT mail_id, object_id, direction, number, mail_date, sender, recipient,
-               content, control_deadline, status_comment, source_section, position
+               content, control_deadline, status_comment, source_section, position, source_attributes
         FROM mail_current
         """
     )
@@ -63,32 +67,33 @@ def validate_replacement(
     existing_mail = {}
     for row in cursor:
         object_id, direction, number = row[1:4]
-        key = (object_id, direction, number.strip().casefold())
+        key = row[0] if mode == "mtp-v2" else (object_id, direction, number.strip().casefold())
         if key in existing_mail:
             raise IngestError("existing_mail_identity_ambiguous")
         existing_mail[key] = row
 
     changed = []
     for record in mail:
-        key = (record["object_id"], record["direction"], record["number"].casefold())
+        legacy_key = (record["object_id"], record["direction"], record["number"].casefold())
+        key = record["mail_id"] if mode == "mtp-v2" else legacy_key
         previous = existing_mail.pop(key, None)
         if previous is not None:
             record["mail_id"] = previous[0]
-        incoming = tuple(record[column] for column in columns)
+        incoming = tuple(record[column] for column in columns[:-1]) + (record.get("source_attributes", {}),)
         if incoming != previous:
             changed.append(incoming)
 
-    missing_blocks = len(existing_blocks.keys() - incoming_blocks)
     missing_mail = len(existing_mail)
-    if missing_blocks or missing_mail:
+    if missing_blocks or missing_mail or removed_tasks:
         if confirmed_hash != content_hash:
             LOG.warning(
-                "source_removal_requires_confirmation run_id=%s blocks=%d mail=%d confirmation=%s",
-                run_id, missing_blocks, missing_mail, content_hash,
+                "source_removal_requires_confirmation run_id=%s blocks=%d mail=%d tasks=%d confirmation=%s",
+                run_id, missing_blocks, missing_mail, len(removed_tasks), content_hash,
             )
             raise IngestError("source_removal_requires_confirmation")
-        LOG.info("source_removal_confirmed run_id=%s blocks=%d mail=%d", run_id, missing_blocks, missing_mail)
-    return MailDelta(changed, [row[0] for row in existing_mail.values()])
+        LOG.info("source_removal_confirmed run_id=%s blocks=%d mail=%d tasks=%d",
+                 run_id, missing_blocks, missing_mail, len(removed_tasks))
+    return MailDelta(changed, [row[0] for row in existing_mail.values()]), removed_tasks
 
 
 def json_value(value: Any) -> Json:
@@ -132,7 +137,7 @@ def update_source_state(
 def update_range(
     cursor: psycopg2.extensions.cursor,
     spec: RangeSpec,
-    values: list[list[str]],
+    values: Any,
     now: datetime,
 ) -> None:
     content_hash = canonical_hash(values)
@@ -218,8 +223,8 @@ def update_object(
         """
         INSERT INTO object_current
             (object_id, title, topic_status, short_status, basis, description,
-             as_of_date, source_key, source_sheet, source_hash, raw_rows, updated_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             as_of_date, source_key, source_sheet, source_hash, raw_rows, source_attributes, updated_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (object_id) DO UPDATE SET
             title = EXCLUDED.title,
             topic_status = EXCLUDED.topic_status,
@@ -231,6 +236,7 @@ def update_object(
             source_sheet = EXCLUDED.source_sheet,
             source_hash = EXCLUDED.source_hash,
             raw_rows = EXCLUDED.raw_rows,
+            source_attributes = EXCLUDED.source_attributes,
             updated_at = EXCLUDED.updated_at
         """,
         (
@@ -245,6 +251,7 @@ def update_object(
             item["source_sheet"],
             item["source_hash"],
             json_value(item["raw_rows"]),
+            json_value(item.get("source_attributes", {})),
             now,
         ),
     )
@@ -282,12 +289,12 @@ def update_object(
         cursor,
         """
         INSERT INTO status_block_current
-            (object_id, block_key, label, value, position, raw_row, updated_at)
+            (object_id, block_key, label, value, position, raw_row, source_attributes, updated_at)
         VALUES %s
         """,
         [
             (item["object_id"], block["block_key"], block["label"], block["value"],
-             block["position"], json_value(block["raw_row"]), now)
+             block["position"], json_value(block["raw_row"]), json_value(block.get("source_attributes", {})), now)
             for block in item["blocks"]
         ],
     )
@@ -303,7 +310,7 @@ def apply_mail_delta(cursor: psycopg2.extensions.cursor, delta: MailDelta, now: 
         """
         INSERT INTO mail_current
             (mail_id, object_id, direction, number, mail_date, sender, recipient,
-             content, control_deadline, status_comment, source_section, position, updated_at)
+             content, control_deadline, status_comment, source_section, position, source_attributes, updated_at)
         VALUES %s
         ON CONFLICT (mail_id) DO UPDATE SET
             object_id = EXCLUDED.object_id,
@@ -317,9 +324,10 @@ def apply_mail_delta(cursor: psycopg2.extensions.cursor, delta: MailDelta, now: 
             status_comment = EXCLUDED.status_comment,
             source_section = EXCLUDED.source_section,
             position = EXCLUDED.position,
+            source_attributes = EXCLUDED.source_attributes,
             updated_at = EXCLUDED.updated_at
         """,
-        [(*row, now) for row in delta.changed],
+        [(*row[:-1], json_value(row[-1]), now) for row in delta.changed],
     )
 
 
@@ -355,8 +363,12 @@ def sync_once(confirmed_hash: str | None = None) -> bool:
             return False
         try:
             layout = read_layout()
+            mode = format_name(layout)
+            with conn:
+                with conn.cursor() as cursor:
+                    assert_compatible(cursor, mode)
             specs = range_specs(layout)
-            values, objects, mail_records, modified_times = load_source(SheetsReader(), layout, specs)
+            values, objects, mail_records, tasks, modified_times = load_source(SheetsReader(), layout, specs)
             now = datetime.now(timezone.utc)
             source_hashes = {
                 source_key: canonical_hash(
@@ -364,6 +376,9 @@ def sync_once(confirmed_hash: str | None = None) -> bool:
                 )
                 for source_key in {spec.source_key for spec in specs}
             }
+            if mode == "mtp-v2":
+                source_hashes = {key: canonical_hash([specs[0].spreadsheet_id, value])
+                                 for key, value in source_hashes.items()}
             layout_hash = canonical_hash(layout)
             overall_hash = canonical_hash({
                 "layout": layout_hash,
@@ -372,8 +387,8 @@ def sync_once(confirmed_hash: str | None = None) -> bool:
             })
             with conn:
                 with conn.cursor() as cursor:
-                    mail_delta = validate_replacement(
-                        cursor, objects, mail_records, overall_hash, confirmed_hash, run_id
+                    mail_delta, removed_tasks = validate_replacement(
+                        cursor, objects, mail_records, tasks, mode, overall_hash, confirmed_hash, run_id
                     )
                     for source_key, source_hash in source_hashes.items():
                         update_source_state(
@@ -394,15 +409,17 @@ def sync_once(confirmed_hash: str | None = None) -> bool:
                     for item in objects:
                         update_object(cursor, item, run_id, now)
                     apply_mail_delta(cursor, mail_delta, now)
+                    if mode == "mtp-v2":
+                        apply_tasks(cursor, tasks, removed_tasks)
                     cursor.execute(
                         """
                         UPDATE source_ingest_run
                         SET completed_at = %s, status = 'succeeded', range_count = %s,
                             object_count = %s, content_hash = %s, error_code = NULL,
-                            source_layout_hash = %s
+                            source_layout_hash = %s, source_format = %s
                         WHERE run_id = %s
                         """,
-                        (now, len(specs), len(objects), overall_hash, layout_hash, str(run_id)),
+                        (now, len(specs), len(objects), overall_hash, layout_hash, mode, str(run_id)),
                     )
             LOG.info(
                 "sync_succeeded run_id=%s ranges=%d objects=%d content_hash=%s duration_ms=%d",

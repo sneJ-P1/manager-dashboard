@@ -2,6 +2,11 @@
 # Run only against an ephemeral database on a private loopback network.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+case "${1:-legacy}" in
+    legacy) integration=pipeline_integration ;;
+    mtp-v2) integration=mtp_pipeline_integration ;;
+    *) echo "Usage: $0 [legacy|mtp-v2]" >&2; exit 2 ;;
+esac
 stage=$(mktemp -d)
 cid=
 cleanup() {
@@ -12,7 +17,7 @@ trap cleanup EXIT
 # Relabel copies, not the checkout or any mounts used by the running stack.
 cp -R infra/postgres/{init,migrations} "$stage/"
 mkdir "$stage/app"
-cp ingest/*.py ingest/source-layout.json tests/pipeline_integration.py "$stage/app/"
+cp ingest/*.py ingest/source-layout.json tests/*pipeline_integration.py "$stage/app/"
 cid=$(podman run --pull=never --rm -d --network none \
     --tmpfs /var/lib/postgresql/data:rw,size=256m \
     -v "$stage/init:/docker-entrypoint-initdb.d:ro,Z" -v "$stage/migrations:/migrations:ro,Z" \
@@ -29,8 +34,8 @@ for ((i=0; i<60; i++)); do
     fi
     sleep 1
 done
-podman exec "$cid" psql -v ON_ERROR_STOP=1 -U postgres -d dashboard_data -f /migrations/016-report-readiness.sql
+podman exec "$cid" psql -v ON_ERROR_STOP=1 -U postgres -d dashboard_data     -f /migrations/016-report-readiness.sql -f /migrations/017-mtp-v2.sql
 podman run --pull=never --rm --network "container:$cid" -e PIPELINE_TEST_DB=isolated \
     -v "$stage/app:/app:ro,Z" --workdir /app --entrypoint python \
     "${INGEST_TEST_IMAGE:-localhost/manager-dashboard_ingester:latest}" \
-    -m unittest -bv test_sheets_source test_report_delivery pipeline_integration
+    -m unittest -bv test_sheets_source test_report_delivery "$integration"

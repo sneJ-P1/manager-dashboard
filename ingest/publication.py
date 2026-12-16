@@ -7,7 +7,9 @@ from datetime import date, datetime, timezone
 import psycopg2
 
 from pipeline_db import ADVISORY_LOCK_ID, db_connect
-from sheets_source import IngestError, canonical_hash, range_specs, read_layout
+from sheets_source import IngestError, canonical_hash
+from source import assert_compatible, format_name, range_specs, read_layout
+from tasks import SQL_COLUMNS
 
 
 LOG = logging.getLogger("dashboard_ingest")
@@ -23,11 +25,12 @@ def _hash_rows(cursor: psycopg2.extensions.cursor) -> list[dict]:
     ]
 
 
-def _snapshot_hash(cursor: psycopg2.extensions.cursor, expected_ids: set[str]) -> tuple[str, int]:
+def _snapshot_hash(cursor: psycopg2.extensions.cursor, expected_ids: set[str], mode: str) -> tuple[str, int]:
+    attrs = ", source_attributes" if mode == "mtp-v2" else ""
     cursor.execute(
-        """
+        f"""
         SELECT object_id, title, topic_status, short_status, basis,
-               description, as_of_date, source_key, source_sheet
+               description, as_of_date, source_key, source_sheet{attrs}
         FROM object_current ORDER BY object_id
         """
     )
@@ -36,35 +39,39 @@ def _snapshot_hash(cursor: psycopg2.extensions.cursor, expected_ids: set[str]) -
         raise IngestError("snapshot_objects_incomplete")
 
     cursor.execute(
-        """
-        SELECT object_id, block_key, label, value, position
+        f"""
+        SELECT object_id, block_key, label, value, position{attrs}
         FROM status_block_current ORDER BY object_id, position, block_key
         """
     )
     blocks = _hash_rows(cursor)
-    if {block["object_id"] for block in blocks} != expected_ids:
+    if mode == "legacy" and {block["object_id"] for block in blocks} != expected_ids:
         raise IngestError("snapshot_status_blocks_empty")
 
     cursor.execute(
-        """
+        f"""
         SELECT mail_id, object_id, direction, number, mail_date, sender,
-               recipient, content, control_deadline, status_comment, source_section, position
+               recipient, content, control_deadline, status_comment, source_section, position{attrs}
         FROM mail_current ORDER BY object_id, mail_date, position, mail_id
         """
     )
-    content_hash = canonical_hash({"objects": objects, "status_blocks": blocks, "mail": _hash_rows(cursor)})
-    return content_hash, len(blocks)
+    content = {"objects": objects, "status_blocks": blocks, "mail": _hash_rows(cursor)}
+    if mode == "mtp-v2":
+        cursor.execute(f"SELECT {SQL_COLUMNS} FROM task_current ORDER BY task_id")
+        content["tasks"] = _hash_rows(cursor)
+        content["source_format"] = mode
+    return canonical_hash(content), len(blocks)
 
 
-def _copy_snapshot(cursor: psycopg2.extensions.cursor, snapshot_id: str) -> None:
+def _copy_snapshot(cursor: psycopg2.extensions.cursor, snapshot_id: str, mode: str) -> None:
     # Each table is copied inside PostgreSQL from the same snapshot used for hashing.
     cursor.execute(
         """
         INSERT INTO weekly_object_snapshot
             (snapshot_id, object_id, title, topic_status, short_status, basis, description,
-             as_of_date, source_key, source_sheet, source_hash)
+             as_of_date, source_key, source_sheet, source_hash, source_attributes)
         SELECT %s, object_id, title, topic_status, short_status, basis, description,
-               as_of_date, source_key, source_sheet, source_hash
+               as_of_date, source_key, source_sheet, source_hash, source_attributes
         FROM object_current
         """,
         (snapshot_id,),
@@ -72,8 +79,8 @@ def _copy_snapshot(cursor: psycopg2.extensions.cursor, snapshot_id: str) -> None
     cursor.execute(
         """
         INSERT INTO weekly_status_block_snapshot
-            (snapshot_id, object_id, block_key, label, value, position)
-        SELECT %s, object_id, block_key, label, value, position FROM status_block_current
+            (snapshot_id, object_id, block_key, label, value, position, source_attributes)
+        SELECT %s, object_id, block_key, label, value, position, source_attributes FROM status_block_current
         """,
         (snapshot_id,),
     )
@@ -81,13 +88,19 @@ def _copy_snapshot(cursor: psycopg2.extensions.cursor, snapshot_id: str) -> None
         """
         INSERT INTO weekly_mail_snapshot
             (snapshot_id, mail_id, object_id, direction, number, mail_date, sender,
-             recipient, content, control_deadline, status_comment, source_section, position)
+             recipient, content, control_deadline, status_comment, source_section, position, source_attributes)
         SELECT %s, mail_id, object_id, direction, number, mail_date, sender,
-               recipient, content, control_deadline, status_comment, source_section, position
+               recipient, content, control_deadline, status_comment, source_section, position, source_attributes
         FROM mail_current
         """,
         (snapshot_id,),
     )
+    if mode == "mtp-v2":
+        cursor.execute(
+            f"""INSERT INTO weekly_task_snapshot (snapshot_id, {SQL_COLUMNS})
+                SELECT %s, {SQL_COLUMNS} FROM task_current""",
+            (snapshot_id,),
+        )
 
 
 def rollback_publication(
@@ -161,6 +174,8 @@ def publish_once(
             with conn.cursor() as cursor:
                 cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 layout = read_layout()
+                mode = format_name(layout)
+                assert_compatible(cursor, mode)
                 layout_hash = canonical_hash(layout)
                 specs = range_specs(layout)
                 expected_source_keys = {spec.source_key for spec in specs}
@@ -198,8 +213,14 @@ def publish_once(
                 }:
                     raise IngestError("snapshot_ranges_incomplete")
 
-                expected_object_ids = {item["id"] for item in layout["objects"]}
-                content_hash, block_count = _snapshot_hash(cursor, expected_object_ids)
+                if mode == "mtp-v2":
+                    cursor.execute("SELECT values_json FROM source_range_current WHERE range_key = 'status.mtp_objects'")
+                    expected_object_ids = {item["object_id"] for item in cursor.fetchone()[0]}
+                else:
+                    expected_object_ids = {item["id"] for item in layout["objects"]}
+                if not expected_object_ids:
+                    raise IngestError("snapshot_objects_incomplete")
+                content_hash, block_count = _snapshot_hash(cursor, expected_object_ids, mode)
 
                 cursor.execute(
                     """
@@ -228,12 +249,12 @@ def publish_once(
                         """
                         INSERT INTO weekly_snapshot
                             (snapshot_id, report_week, revision, as_of_date,
-                             published_at, content_hash, created_from_run_id)
-                        VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, %s, %s)
+                             published_at, content_hash, created_from_run_id, source_format)
+                        VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s)
                         """,
-                        (str(snapshot_id), report_week, revision, as_of_date, content_hash, str(run_id)),
+                        (str(snapshot_id), report_week, revision, as_of_date, content_hash, str(run_id), mode),
                     )
-                    _copy_snapshot(cursor, str(snapshot_id))
+                    _copy_snapshot(cursor, str(snapshot_id), mode)
                     cursor.execute(
                         """
                         INSERT INTO published_snapshot (report_week, snapshot_id, updated_at)
@@ -251,10 +272,10 @@ def publish_once(
                     UPDATE source_ingest_run
                     SET completed_at = CURRENT_TIMESTAMP, status = 'succeeded',
                         range_count = %s, object_count = %s, content_hash = %s, error_code = NULL,
-                        publication_revision = %s
+                        publication_revision = %s, source_format = %s
                     WHERE run_id = %s
                     """,
-                    (len(expected_range_keys), len(expected_object_ids), content_hash, revision, str(run_id)),
+                    (len(expected_range_keys), len(expected_object_ids), content_hash, revision, mode, str(run_id)),
                 )
 
         LOG.info(
