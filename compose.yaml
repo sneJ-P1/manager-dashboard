@@ -20,7 +20,7 @@ services:
       - default
       - superset_database
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "dashboard_data"]
       interval: 5s
       timeout: 3s
       retries: 12
