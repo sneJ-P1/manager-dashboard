@@ -67,11 +67,12 @@ podman-compose --profile backup run --rm postgres-backup check
 
 1. Согласуйте окно, остановите таймеры отчёта и копирования, завершите текущие задания. Зафиксируйте версию и имя Compose-проекта. Сделайте и проверьте резервную копию обеих баз, сохраните конфигурацию и файлы прошлой версии.
 2. Для RPM/DEB после обновления пакета перенесите из `/usr/share/manager-dashboard` штатные файлы в рабочий каталог, для архива возьмите их из новой распаковки. Заменяйте только файлы приложения и шаблоны. Сохраните `.env`, секреты, рабочую схему источников, согласованные изменения конфигурации и каталог отчётов. Сохраните имя Compose-проекта и том PostgreSQL.
-3. Соберите образы командой `podman-compose build superset ingester`. Остановите загрузчик и Superset. Для базы на 012 задайте `DASHBOARD_REPORT_PASSWORD` в `.env`, пересоздайте PostgreSQL с тем же томом, дождитесь готовности и примените 013, затем 014. Для базы на 013 примените только 014. Используйте `psql` с остановкой при ошибке:
+3. Соберите образы командой `podman-compose build superset ingester`. Остановите загрузчик и Superset. Для базы на 012 задайте `DASHBOARD_REPORT_PASSWORD` в `.env`, пересоздайте PostgreSQL с тем же томом, дождитесь готовности и примените 013, 014 и 015 по порядку. Для базы на 013 примените 014, затем 015. Миграция 015 восстанавливает права резервного копирования журнала отчётов. Если база уже на 014 и резервное копирование упало на `report_operation_run`, остановите задания, примените только 015 и повторите копирование до остальных изменений. Используйте `psql` с остановкой при ошибке:
 
    ```sh
    podman-compose exec -T postgres pg_isready -h 127.0.0.1 -U postgres -d dashboard_data
    podman-compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d dashboard_data -f /migrations/014-report-operations.sql
+   podman-compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d dashboard_data -f /migrations/015-report-backup-ownership.sql
    ```
 
    Для шага 013 используется тот же вызов с `/migrations/013-reliable-publication.sql`. Скрипты первоначальной инициализации срабатывают только на пустом томе. `down -v` удаляет том вместе с обеими базами.

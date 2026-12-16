@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo="$(git rev-parse --show-toplevel)"
 revision="$(git -C "$repo" rev-parse --verify "${1:-HEAD}^{commit}")"
-version=0.1.1
+version=0.1.2
 release=1
 mkdir -p "${2:-delivery}"
 output="$(cd "${2:-delivery}" && pwd)"

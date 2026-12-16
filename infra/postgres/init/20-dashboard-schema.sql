@@ -16,3 +16,4 @@ SET ROLE dashboard_app;
 RESET ROLE;
 \i /migrations/013-reliable-publication.sql
 \i /migrations/014-report-operations.sql
+\i /migrations/015-report-backup-ownership.sql

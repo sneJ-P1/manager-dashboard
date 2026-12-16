@@ -9,6 +9,9 @@ BEGIN
        OR to_regclass('public.v_report_operation_log') IS NULL THEN
         RAISE EXCEPTION 'clean_install_missing_report_schema';
     END IF;
+    IF NOT has_table_privilege('dashboard_app', 'report_operation_run', 'SELECT') THEN
+        RAISE EXCEPTION 'dashboard_backup_cannot_read_report_log';
+    END IF;
     IF NOT has_table_privilege('dashboard_reader', 'v_report_readiness', 'SELECT')
        OR NOT has_table_privilege('dashboard_reader', 'v_report_operation_log', 'SELECT')
        OR has_table_privilege('dashboard_reader', 'report_operation_run', 'INSERT')
@@ -50,6 +53,7 @@ sed 's/dashboard_data/dashboard_ci_upgrade/g' /migrations/001-runtime-roles.sql 
     sed 's/dashboard_data/dashboard_ci_upgrade/g' /migrations/013-reliable-publication.sql
     printf '%s\n' '\i /migrations/014-report-operations.sql'
     printf '%s\n' '\i /migrations/014-report-operations.sql'
+    printf '%s\n' '\i /migrations/015-report-backup-ownership.sql'
 } | psql -X -v ON_ERROR_STOP=1 -U postgres -d dashboard_ci_upgrade
 
 psql -X -v ON_ERROR_STOP=1 -U postgres -d dashboard_ci_upgrade <<'SQL'
@@ -59,6 +63,9 @@ BEGIN
        OR to_regclass('public.v_report_readiness') IS NULL
        OR to_regclass('public.v_report_operation_log') IS NULL THEN
         RAISE EXCEPTION 'upgrade_013_to_014_missing_report_schema';
+    END IF;
+    IF NOT has_table_privilege('dashboard_app', 'report_operation_run', 'SELECT') THEN
+        RAISE EXCEPTION 'dashboard_backup_cannot_read_report_log';
     END IF;
     IF NOT has_table_privilege('dashboard_reader', 'v_report_readiness', 'SELECT')
        OR NOT has_table_privilege('dashboard_reader', 'v_report_operation_log', 'SELECT')
@@ -76,4 +83,4 @@ END
 $$;
 SQL
 
-printf '%s\n' 'PostgreSQL clean install, migration 013→014, idempotency, and role grants passed.'
+printf '%s\n' 'PostgreSQL clean install, migration 013→015, idempotency, and role grants passed.'
