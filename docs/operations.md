@@ -79,6 +79,15 @@ podman-compose --profile backup run --rm postgres-backup check
 
 При сбое после изменения схемы остановите обновление и сохраните логи. Выберите согласованный снимок Restic командой `podman-compose --profile backup run --rm postgres-backup snapshots`. Проверьте состав через `podman-compose --profile backup run --rm postgres-backup ls SNAPSHOT_ID` и восстановите **обе** базы из одного снимка в отдельную среду с совместимыми версиями. Команда `podman-compose --profile backup run --rm -T postgres-backup dump SNAPSHOT_ID ПУТЬ` выдаёт дамп в stdout для `pg_restore`. Проверьте владельцев баз `dashboard_app` и `superset_app`, исходный ключ Superset, вход, роли и нужный недельный срез. Переключение выполняйте после проверки. Время восстановления предстоит измерить в контуре заказчика.
 
-## Приёмка в целевой среде
+## Проверки перед передачей
 
-Назначьте ответственных за сервис, закрытие недели и поддержку. Подтвердите корпоративный вход и HTTPS, контракт таблиц, пробную доставку SMTP, резервирование и пробное восстановление. CI покрывает чистую установку основного стека, миграцию 013 → 014, права и отправку через тестовый SMTP.
+Назначьте ответственных за сервис, закрытие недели и поддержку. Подтвердите корпоративный вход и HTTPS, контракт таблиц, пробную доставку SMTP, резервирование и пробное восстановление.
+
+Для модульных проверок и SMTP используйте Python 3.12 с зависимостями из `ingest/requirements.txt`. Сценарий SMTP использует loopback и тестовый сертификат.
+
+```sh
+python -m unittest discover -s ingest
+python tests/ci/check_smtp.py
+```
+
+В Git также есть `tests/ci/compose.yaml` для ручной проверки ролей и миграций. Используйте его как второй Compose-файл только на отдельном стенде с новым томом и временными учётными данными. После запуска PostgreSQL, Superset и Nginx выполните `exec -T postgres sh /ci/check_postgres.sh`. Запустите provisioner, затем выполните `exec -T superset python /ci/check_superset_roles.py` с теми же параметрами проекта и Compose-файлов.

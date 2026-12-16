@@ -133,7 +133,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      GOOGLE_SERVICE_ACCOUNT_FILE: /run/secrets/google-service-account.json
+      GOOGLE_SERVICE_ACCOUNT_FILE: /run/manager-dashboard-secrets/google-service-account.json
       SOURCE_LAYOUT_FILE: /run/config/source-layout.json
       STATUS_SPREADSHEET_ID: ${STATUS_SPREADSHEET_ID:?Set STATUS_SPREADSHEET_ID in .env}
       MAIL_REGISTER_SPREADSHEET_ID: ${MAIL_REGISTER_SPREADSHEET_ID:?Set MAIL_REGISTER_SPREADSHEET_ID in .env}
@@ -144,7 +144,7 @@ services:
       DASHBOARD_DB_PORT: 5432
       DASHBOARD_DB_NAME: dashboard_data
     volumes:
-      - ./secrets/google-service-account.json:/run/secrets/google-service-account.json:ro,Z
+      - ./secrets/google-service-account.json:/run/manager-dashboard-secrets/google-service-account.json:ro,Z
       - ${SOURCE_LAYOUT_PATH:-./ingest/source-layout.json}:/run/config/source-layout.json:ro,Z
     read_only: true
     cap_drop:
@@ -204,7 +204,7 @@ services:
         condition: service_healthy
     environment:
       RESTIC_REPOSITORY: /repository
-      RESTIC_PASSWORD_FILE: /run/secrets/restic-password
+      RESTIC_PASSWORD_FILE: /run/manager-dashboard-secrets/restic-password
       RESTIC_CACHE_DIR: /tmp/restic-cache
       BACKUP_HOSTNAME: ${BACKUP_HOSTNAME:-manager-dashboard}
       PGHOST: postgres
@@ -215,7 +215,7 @@ services:
       SUPERSET_DB_PASSWORD: ${SUPERSET_DB_PASSWORD:?Set SUPERSET_DB_PASSWORD in .env}
     volumes:
       - ${BACKUP_STORAGE_PATH:?Set BACKUP_STORAGE_PATH in .env}:/repository:rw,Z
-      - ./secrets/restic-password:/run/secrets/restic-password:ro,Z
+      - ./secrets/restic-password:/run/manager-dashboard-secrets/restic-password:ro,Z
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=${BACKUP_TMPFS_SIZE:-1g}
     cap_drop:

@@ -21,7 +21,7 @@ Google Sheets → Python-загрузчик → PostgreSQL → Superset ← Ngin
 | --- | --- |
 | Развернуть, обновить или диагностировать сервис | [Руководство эксплуатации](docs/operations.md) |
 | Подобрать формат поставки и собрать пакет | [Установка из RPM, DEB или архива](docs/installation.md) |
-| Проверить миграции и сборку | [Workflow CI](https://github.com/sneJ-P1/manager-dashboard/blob/60091af152875d05e543a7efb1eb5d72fbd6e847/.github/workflows/ci.yml), [порядок миграций](infra/postgres/init/20-dashboard-schema.sql) |
+| Проверить миграции и приложение | [Проверки перед передачей](docs/operations.md#проверки-перед-передачей), [порядок миграций](infra/postgres/init/20-dashboard-schema.sql) |
 
 После установки локального стенда проверьте `curl -fsS http://127.0.0.1:8088/health`. Этот запрос проверяет маршрут до Superset. После входа проверьте доступ по ролям и дату последнего успешного чтения источников.
 

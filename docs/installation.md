@@ -2,8 +2,8 @@
 
 | Формат | Как установить |
 | --- | --- |
-| RPM для Fedora и совместимых систем | `sudo dnf install ./manager-dashboard-compose-0.1.0-1.noarch.rpm` |
-| DEB для Debian и совместимых систем | `sudo apt install ./manager-dashboard-compose_0.1.0-1_all.deb` |
+| RPM для Fedora и совместимых систем | `sudo dnf install ./manager-dashboard-compose-0.1.1-1.noarch.rpm` |
+| DEB для Debian и совместимых систем | `sudo apt install ./manager-dashboard-compose_0.1.1-1_all.deb` |
 | Архив Compose | Распакуйте каталог `manager-dashboard/` в домашний каталог служебной учётной записи. |
 
 Если вместе с поставкой получен `SHA256SUMS`, проверьте его командой `sha256sum -c SHA256SUMS` из каталога с файлами. Пакеты для пилота распространяются вместе с контрольными суммами через согласованный канал.
