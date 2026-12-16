@@ -1,0 +1,12 @@
+[Unit]
+Description=Create an encrypted manager-dashboard PostgreSQL backup
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/manager-dashboard
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env podman-compose --profile backup run --rm postgres-backup run
+TimeoutStartSec=6h
+SyslogIdentifier=manager-dashboard-backup

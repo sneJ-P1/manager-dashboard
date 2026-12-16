@@ -1,0 +1,11 @@
+[Unit]
+Description=Run manager-dashboard backup every Sunday
+
+[Timer]
+OnCalendar=Sun *-*-* 02:00:00 Europe/Moscow
+Persistent=true
+RandomizedDelaySec=15m
+Unit=manager-dashboard-backup.service
+
+[Install]
+WantedBy=timers.target

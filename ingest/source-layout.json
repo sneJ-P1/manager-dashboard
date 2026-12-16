@@ -1,0 +1,25 @@
+{
+  "objects": [
+    {
+      "id": "pilot-object-01",
+      "sheet": "Благоустройство теттритории",
+      "last_row": 23,
+      "minimum_blocks": 23
+    },
+    {
+      "id": "pilot-object-02",
+      "sheet": "Реконструкция здания",
+      "last_row": 18,
+      "minimum_blocks": 18
+    }
+  ],
+  "mail": {
+    "sheet": "Структура фиксации писем",
+    "header_row": 4,
+    "current_object_header_row": 12,
+    "sections": [
+      {"key": "main", "label": "Основные письма", "first_row": 5, "last_row": 10, "minimum_rows": 6},
+      {"key": "current", "label": "Текущая переписка", "first_row": 13, "last_row": 15, "minimum_rows": 3}
+    ]
+  }
+}

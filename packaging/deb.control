@@ -1,0 +1,8 @@
+Package: manager-dashboard-compose
+Section: admin
+Priority: optional
+Architecture: all
+Maintainer: Manager Dashboard project team <maintainers@example.invalid>
+Description: Compose deployment files for Manager Dashboard
+ Includes container build sources, database migrations and operations
+ documentation for deployment under a separate service account.
