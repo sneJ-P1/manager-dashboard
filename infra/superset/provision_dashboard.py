@@ -109,27 +109,12 @@ def table_chart_params(
     dataset_id: int,
     columns: list[str],
     *,
-    stale_column: str | None = None,
     allow_render_html: bool = False,
     include_search: bool = False,
     server_pagination: bool = False,
     page_length: int = 10,
     conditional_formatting: list[dict[str, Any]] | None = None,
 ) -> str:
-    formatting_rules = list(conditional_formatting or [])
-    if stale_column:
-        formatting_rules.append(
-            {
-                "column": stale_column,
-                "operator": "is true",
-                "colorScheme": "colorError",
-                "toAllRow": True,
-                "toTextColor": False,
-                "useGradient": False,
-                "columnFormatting": "ENTIRE_ROW",
-                "objectFormatting": "BACKGROUND_COLOR",
-            }
-        )
     return json.dumps(
         {
             "datasource": f"{dataset_id}__table",
@@ -150,7 +135,7 @@ def table_chart_params(
             "server_page_length": page_length,
             "table_timestamp_format": "smart_date",
             "column_config": {},
-            "conditional_formatting": formatting_rules,
+            "conditional_formatting": conditional_formatting or [],
             "allow_render_html": allow_render_html,
             "extra_form_data": {},
             "url_params": {},
@@ -371,31 +356,86 @@ LEGACY_CHART_NAMES = {
 }
 
 
+# Static, light backgrounds stay legible in either Superset theme; the native
+# Table plugin chooses the black/white text with the better contrast ratio.
+STATUS_BACKGROUNDS = {
+    "critical": "#F9DDE3",
+    "warning": "#FFF0CB",
+    "positive": "#E0F3E8",
+    "progress": "#E1EDFA",
+    "neutral": "#EDF0F4",
+}
+OBJECT_STATUS_TONES = {
+    "Требует внимания": "critical",
+    "Нужно решение": "critical",
+    "Не требует внимания": "positive",
+    "Завершено": "positive",
+    "В работе": "progress",
+    "На паузе": "warning",
+}
+
+STATUS_COLUMNS = {
+    **dict.fromkeys((
+        "v_manager_attention_current", "v_manager_object_current",
+        "v_manager_object_by_week", "v_manager_object_detail_by_week",
+    ), ("Статус", {
+        spelling: tone for label, tone in OBJECT_STATUS_TONES.items()
+        for spelling in (label, label.lower(), label.upper())
+    })),
+    "v_manager_ingest_log": ("Результат", {
+        "Успешно": "positive", "Не обновлено": "critical", "В обработке": "progress",
+    }),
+    "v_ingest_log": ("status", {
+        "succeeded": "positive", "failed": "critical", "running": "progress",
+    }),
+    "v_report_operation_log": ("status", {
+        "ready": "positive",
+        "accepted_by_relay": "positive",
+        "failed": "critical",
+        "delivery_unknown": "warning",
+        "simulated": "neutral",
+    }),
+    "v_report_readiness": ("Состояние", {
+        "Готов к отправке": "positive",
+        "Опрос отклонён: исправьте источник и повторите загрузку": "critical",
+        "Опубликован пустой срез": "critical",
+        "Нет полной проверки источников": "warning",
+        "Есть устаревшие источники": "warning",
+        "Срез за неделю не опубликован": "warning",
+        "После публикации изменились данные": "warning",
+    }),
+}
+
+
+def status_formatting_for(table: str) -> list[dict[str, Any]]:
+    def rule(column: str, operator: str, target: str, tone: str) -> dict[str, Any]:
+        # Superset 6.1 requires targetValue (even for boolean operators), and "="
+        # rather than "==" for exact string equality. Scope is the status cell.
+        return {
+            "column": column,
+            "operator": operator,
+            "targetValue": target,
+            "colorScheme": STATUS_BACKGROUNDS[tone],
+            "objectFormatting": "BACKGROUND_COLOR",
+            "useGradient": False,
+        }
+
+    if table == "v_source_health":
+        return [rule("is_stale", "is true", "", "warning"), rule("is_stale", "is false", "", "positive")]
+    if table == "v_manager_source_health":
+        # These two labels are generated constants inside <span> in the view,
+        # not sheet text. Match the labels, independent of their HTML styles.
+        return [
+            rule("Состояние загрузки", "containing", "Чтение не подтверждено более 30 минут", "warning"),
+            rule("Состояние загрузки", "containing", "Чтение прошло успешно", "positive"),
+        ]
+    if table in STATUS_COLUMNS:
+        column, values = STATUS_COLUMNS[table]
+        return [rule(column, "=", label, tone) for label, tone in values.items()]
+    return []
+
+
 def chart_specs() -> dict[str, list[ChartSpec]]:
-    status_formatting = [
-        {
-            "column": "Статус",
-            "operator": "==",
-            "value": "Требует внимания",
-            "colorScheme": "colorError",
-            "toAllRow": True,
-            "toTextColor": False,
-            "useGradient": False,
-            "columnFormatting": "ENTIRE_ROW",
-            "objectFormatting": "BACKGROUND_COLOR",
-        },
-        {
-            "column": "Статус",
-            "operator": "==",
-            "value": "Не требует внимания",
-            "colorScheme": "colorSuccess",
-            "toAllRow": True,
-            "toTextColor": False,
-            "useGradient": False,
-            "columnFormatting": "ENTIRE_ROW",
-            "objectFormatting": "BACKGROUND_COLOR",
-        },
-    ]
     return {
         "portfolio-overview": [
             (
@@ -403,14 +443,14 @@ def chart_specs() -> dict[str, list[ChartSpec]]:
                 "v_manager_attention_current",
                 ["Название", "Статус", "Краткая сводка"],
                 "Объекты, по которым нужна реакция. Если их нет, список пуст.",
-                {"conditional_formatting": status_formatting, "page_length": 3, "allow_render_html": True},
+                {"page_length": 3, "allow_render_html": True},
             ),
             (
                 "Статусы объектов",
                 "v_manager_object_current",
                 ["Название", "Статус", "Краткая сводка"],
                 "Текущий статус каждого объекта.",
-                {"conditional_formatting": status_formatting, "page_length": 5, "allow_render_html": True},
+                {"page_length": 5, "allow_render_html": True},
             ),
             (
                 "Изменения на объектах",
@@ -505,7 +545,7 @@ def chart_specs() -> dict[str, list[ChartSpec]]:
                 "v_source_health",
                 None,
                 "Техническое состояние подключённых источников и переход к полному журналу.",
-                {"stale_column": "is_stale", "allow_render_html": True},
+                {"allow_render_html": True},
             ),
             (
                 "Журнал проблем загрузки",
@@ -553,13 +593,16 @@ def provision_charts(
                 columns = DATASET_COLUMNS[table]
             if not columns or not set(columns).issubset(DATASET_COLUMNS[table]):
                 raise RuntimeError(f"chart_columns_mismatch_{table}")
+            rules = status_formatting_for(table)
+            if any(rule["column"] not in columns for rule in rules):
+                raise RuntimeError(f"status_column_missing_{table}")
             payload = {
                 "slice_name": name,
                 "description": description,
                 "viz_type": "table",
                 "datasource_id": dataset_id,
                 "datasource_type": "table",
-                "params": table_chart_params(dataset_id, columns, **options),
+                "params": table_chart_params(dataset_id, columns, conditional_formatting=rules, **options),
                 "query_context_generation": True,
             }
             matches = by_source.get((dataset_id, name)) or [
