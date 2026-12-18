@@ -68,6 +68,32 @@ def required(name: str) -> str:
     return value
 
 
+def mail_object_links(layout: dict[str, Any]) -> dict[tuple[str, str, str], str] | None:
+    mail = layout["mail"]
+    if "object_links" not in mail:
+        return None
+    entries = mail["object_links"]
+    if not isinstance(entries, list):
+        raise IngestError("source_layout_invalid")
+    sections = {section["key"] for section in mail["sections"]}
+    object_ids = {item["id"] for item in layout["objects"]}
+    links = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"section", "direction", "number", "object_id"}:
+            raise IngestError("source_layout_invalid")
+        if not all(isinstance(value, str) for value in entry.values()):
+            raise IngestError("source_layout_invalid")
+        section = entry["section"]
+        direction = entry["direction"].strip().casefold()
+        number = entry["number"].strip().casefold()
+        object_id = entry["object_id"]
+        key = (section, direction, number)
+        if section not in sections or direction not in {"вх", "исх"} or not number or object_id not in object_ids or key in links:
+            raise IngestError("source_layout_invalid")
+        links[key] = object_id
+    return links
+
+
 def read_layout() -> dict[str, Any]:
     path = Path(os.environ.get("SOURCE_LAYOUT_FILE", Path(__file__).with_name("source-layout.json")))
     try:
@@ -88,7 +114,9 @@ def read_layout() -> dict[str, Any]:
             raise ValueError
         if len({item["id"] for item in objects}) != len(objects) or len({item["sheet"] for item in objects}) != len(objects):
             raise ValueError
-        header_rows = [mail["header_row"], mail["current_object_header_row"]]
+        header_rows = [mail["header_row"]]
+        if "object_links" not in mail or "current_object_header_row" in mail:
+            header_rows.append(mail["current_object_header_row"])
         if not mail["sheet"].strip() or not all(type(row) is int and row > 0 for row in header_rows):
             raise ValueError
         if not all(
@@ -108,6 +136,7 @@ def read_layout() -> dict[str, Any]:
             raise ValueError
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise IngestError("source_layout_invalid") from exc
+    mail_object_links(layout)
     return layout
 
 
@@ -120,19 +149,24 @@ def range_specs(layout: dict[str, Any]) -> list[RangeSpec]:
     mail = layout["mail"]
     sheet = quoted_sheet(mail["sheet"])
     header = mail["header_row"]
-    current_header = mail["current_object_header_row"]
+    legacy_title_column = "object_links" not in mail
+    last_column, columns = ("I", 9) if legacy_title_column else ("H", 8)
     return [
         *(
             RangeSpec(f"status.{item['id']}", "status", status_id,
                       f"{quoted_sheet(item['sheet'])}!A1:B{item['last_row']}", item["last_row"], 2)
             for item in layout["objects"]
         ),
-        RangeSpec("mail.headers", "mail_register", mail_id, f"{sheet}!A{header}:I{header}", 1, 9),
-        RangeSpec("mail.current_header", "mail_register", mail_id, f"{sheet}!I{current_header}", 1, 1),
+        RangeSpec("mail.headers", "mail_register", mail_id, f"{sheet}!A{header}:{last_column}{header}", 1, columns),
+        *(
+            [RangeSpec("mail.current_header", "mail_register", mail_id,
+                       f"{sheet}!I{mail['current_object_header_row']}", 1, 1)]
+            if legacy_title_column else []
+        ),
         *(
             RangeSpec(f"mail.{part['key']}", "mail_register", mail_id,
-                      f"{sheet}!A{part['first_row']}:I{part['last_row']}",
-                      part["last_row"] - part["first_row"] + 1, 9)
+                      f"{sheet}!A{part['first_row']}:{last_column}{part['last_row']}",
+                      part["last_row"] - part["first_row"] + 1, columns)
             for part in mail["sections"]
         ),
     ]
@@ -382,14 +416,16 @@ def normalized_object_title(value: str) -> str:
 
 
 def normalize_mail_records(
-    values: dict[str, list[list[str]]], objects: list[dict[str, Any]], sections: list[dict[str, Any]]
+    values: dict[str, list[list[str]]], objects: list[dict[str, Any]], sections: list[dict[str, Any]],
+    links: dict[tuple[str, str, str], str] | None = None,
 ) -> list[dict[str, Any]]:
     objects_by_title: dict[str, str] = {}
-    for item in objects:
-        key = normalized_object_title(item["title"])
-        if not key or key in objects_by_title:
-            raise IngestError("mail_object_title_ambiguous")
-        objects_by_title[key] = item["object_id"]
+    if links is None:
+        for item in objects:
+            key = normalized_object_title(item["title"])
+            if not key or key in objects_by_title:
+                raise IngestError("mail_object_title_ambiguous")
+            objects_by_title[key] = item["object_id"]
 
     records: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -398,13 +434,21 @@ def normalize_mail_records(
         for offset, row in enumerate(values[f"mail.{section['key']}"]):
             if not any(cell.strip() for cell in row):
                 continue
-            direction, number, mail_date, sender, recipient, content, deadline, comment, object_title = row
+            direction, number, mail_date, sender, recipient, content, deadline, comment = row[:8]
             direction = direction.strip().casefold()
             if direction not in {"вх", "исх"}:
                 raise IngestError("mail_direction_invalid")
-            if not all((number.strip(), sender.strip(), recipient.strip(), content.strip(), object_title.strip())):
+            if links is not None and not any(cell.strip() for cell in row[1:]):
+                continue
+            if not all(cell.strip() for cell in (number, sender, recipient, content)):
                 raise IngestError("mail_required_field_missing")
-            object_id = objects_by_title.get(normalized_object_title(object_title))
+            if links is None:
+                title = normalized_object_title(row[8])
+                if not title:
+                    raise IngestError("mail_required_field_missing")
+                object_id = objects_by_title.get(title)
+            else:
+                object_id = links.get((section["key"], direction, number.strip().casefold()))
             if object_id is None:
                 raise IngestError("mail_object_not_found")
             mail_id = canonical_hash([object_id, direction, number.strip().casefold()])
@@ -444,7 +488,12 @@ def load_source(
 ]:
     values = reader.read_ranges(specs)
     headers = [value.strip().casefold() for value in values["mail.headers"][0]]
-    if headers != EXPECTED_MAIL_HEADERS or values["mail.current_header"][0][0].strip().casefold() != "объект":
+    links = mail_object_links(layout)
+    if links is None:
+        valid_header = headers == EXPECTED_MAIL_HEADERS and values["mail.current_header"][0][0].strip().casefold() == "объект"
+    else:
+        valid_header = headers == EXPECTED_MAIL_HEADERS[:-1]
+    if not valid_header:
         raise IngestError("mail_register_header_mismatch")
     objects = []
     for card in layout["objects"]:
@@ -452,7 +501,7 @@ def load_source(
         if len(item["blocks"]) < card["minimum_blocks"]:
             raise IngestError("status_card_incomplete")
         objects.append(item)
-    mail_records = normalize_mail_records(values, objects, layout["mail"]["sections"])
+    mail_records = normalize_mail_records(values, objects, layout["mail"]["sections"], links)
     source_ids = {spec.source_key: spec.spreadsheet_id for spec in specs}
     by_book = {book: reader.modified_at(book) for book in dict.fromkeys(source_ids.values())}
     modified_times = {key: by_book[book] for key, book in source_ids.items()}

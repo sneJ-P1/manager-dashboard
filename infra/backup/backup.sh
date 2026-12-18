@@ -63,11 +63,15 @@ case "$operation" in
 
         run_id="$(cat /proc/sys/kernel/random/uuid)"
         created_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-        workdir=/tmp/manager-dashboard-backup
-        if [[ -e "$workdir" ]]; then
-            fail "temporary backup directory already exists"
+        backup_dir=/tmp/manager-dashboard-backup
+        if ! mkdir -m 0700 -- "$backup_dir"; then
+            if [[ -e "$backup_dir" || -L "$backup_dir" ]]; then
+                fail "temporary backup directory already exists"
+            fi
+            fail "failed to create the temporary backup directory"
         fi
-        mkdir -m 0700 "$workdir"
+        # The EXIT trap removes only a directory created by this invocation.
+        workdir="$backup_dir"
         log "Starting backup set $run_id"
 
         log "Backing up dashboard_data"

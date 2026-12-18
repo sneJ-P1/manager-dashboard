@@ -8,11 +8,15 @@ from unittest.mock import Mock, patch
 from google.auth.exceptions import TransportError
 
 from sheets_source import (
+    EXPECTED_MAIL_HEADERS,
     IngestError,
     RangeSpec,
     SheetsReader,
+    canonical_hash,
+    load_source,
     normalize_card,
     normalize_mail_records,
+    range_specs,
     read_layout,
 )
 
@@ -27,6 +31,82 @@ class SheetsSourceTests(unittest.TestCase):
             with patch.dict(os.environ, {"SOURCE_LAYOUT_FILE": str(path)}):
                 with self.assertRaisesRegex(IngestError, "source_layout_invalid"):
                     read_layout()
+
+    def test_explicit_object_links_validate_layout_and_change_its_fingerprint(self):
+        layout = json.loads(Path(__file__).with_name("source-layout.json").read_text(encoding="utf-8"))
+        layout["mail"].pop("current_object_header_row")
+        mapping = {"section": "main", "direction": " ВХ ", "number": " 0017 ",
+                   "object_id": layout["objects"][0]["id"]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "layout.json"
+            with patch.dict(os.environ, {"SOURCE_LAYOUT_FILE": str(path)}):
+                layout["mail"]["object_links"] = [mapping]
+                path.write_text(json.dumps(layout), encoding="utf-8")
+                before = canonical_hash(read_layout())
+                layout["mail"]["object_links"] = [dict(mapping, object_id=layout["objects"][1]["id"])]
+                path.write_text(json.dumps(layout), encoding="utf-8")
+                self.assertNotEqual(canonical_hash(read_layout()), before)
+                for bad_links in (
+                    None, [None], [dict(mapping, section="absent")], [dict(mapping, direction="new")],
+                    [dict(mapping, number=" ")], [dict(mapping, number=17)], [dict(mapping, object_id="absent")],
+                    [dict(mapping, typo="x")], [mapping, dict(mapping, direction="вх", number="0017")],
+                ):
+                    with self.subTest(bad_links=bad_links):
+                        layout["mail"]["object_links"] = bad_links
+                        path.write_text(json.dumps(layout), encoding="utf-8")
+                        with self.assertRaisesRegex(IngestError, "source_layout_invalid"):
+                            read_layout()
+
+    def test_two_letter_layouts_read_their_exact_ranges_and_resolve_one_stable_identity(self):
+        layout = json.loads(Path(__file__).with_name("source-layout.json").read_text(encoding="utf-8"))
+        object_id = layout["objects"][0]["id"]
+        section = dict(layout["mail"]["sections"][0], minimum_rows=1)
+        layout["mail"]["sections"] = [section]
+        reader = Mock()
+        reader.modified_at.return_value = None
+        values = {}
+        for index, card in enumerate(layout["objects"]):
+            values[f"status.{card['id']}"] = [
+                [f"Поле {index}.{n}", ""] for n in range(card["last_row"])
+            ]
+        rows = [" Вх ", " 0017 ", "05.12.2026", "А", "Б", "Учебное письмо", "", ""]
+        values["mail.headers"] = [EXPECTED_MAIL_HEADERS]
+        values["mail.current_header"] = [["Объект"]]
+        values["mail.main"] = [rows + [" Поле 0.0 "]]
+        reader.read_ranges.return_value = values
+        with patch.dict(os.environ, {"STATUS_SPREADSHEET_ID": "cards", "MAIL_REGISTER_SPREADSHEET_ID": "letters"}):
+            specs = range_specs(layout)
+            self.assertEqual([(spec.range_a1.rsplit("!", 1)[-1], spec.columns) for spec in specs[-3:]],
+                             [("A4:I4", 9), ("I12", 1), ("A5:I10", 9)])
+            expected, = load_source(reader, layout, specs)[2]
+            layout["mail"]["object_links"] = [
+                {"section": "main", "direction": "вх", "number": "0017", "object_id": object_id}
+            ]
+            specs = range_specs(layout)
+            self.assertEqual([(spec.range_a1.rsplit("!", 1)[-1], spec.columns) for spec in specs[-2:]],
+                             [("A4:H4", 8), ("A5:H10", 8)])
+            values["mail.headers"] = [EXPECTED_MAIL_HEADERS[:-1]]
+            values.pop("mail.current_header")
+            placeholder = ["исх", "", "", "", "", "", "", ""]
+            values["mail.main"] = [rows, placeholder]
+            actual, = load_source(reader, layout, specs)[2]
+            self.assertEqual(actual, expected)
+            values["mail.main"] = [placeholder]
+            with self.assertRaisesRegex(IngestError, "mail_section_incomplete"):
+                load_source(reader, layout, specs)
+            values["mail.main"] = [rows, [*placeholder[:-1], "Начали заполнять"]]
+            with self.assertRaisesRegex(IngestError, "mail_required_field_missing"):
+                load_source(reader, layout, specs)
+            values["mail.main"] = [rows, rows]
+            with self.assertRaisesRegex(IngestError, "mail_number_duplicate"):
+                load_source(reader, layout, specs)
+            values["mail.main"] = [rows]
+            layout["mail"]["object_links"] = []
+            with self.assertRaisesRegex(IngestError, "mail_object_not_found"):
+                load_source(reader, layout, specs)
+            values["mail.headers"] = [EXPECTED_MAIL_HEADERS]
+            with self.assertRaisesRegex(IngestError, "mail_register_header_mismatch"):
+                load_source(reader, layout, specs)
 
     @staticmethod
     def grid(*rows, row=0, column=0):

@@ -118,3 +118,69 @@ class CurrentReportGateTests(unittest.TestCase):
         seed.cli("report-check")
         self.assertEqual(seed.query("SELECT count(*) FROM mail_current"), [(8,)])
         seed.smtp.assert_called_once()
+
+        self.check_explicit_legacy_letter_links(seed, current_publish)
+
+    def check_explicit_legacy_letter_links(self, seed, current_publish):
+        # Switch only the representation of the accepted letters: use the same
+        # two books and normal CLI, but match the original A:H sheet by explicit ID.
+        before = seed.query("SELECT mail_id, object_id FROM mail_current ORDER BY mail_id")
+        published = seed.query("SELECT * FROM published_snapshot ORDER BY report_week")
+        history_query = """
+            SELECT report_week, mail.mail_id, mail.object_id, mail.number
+            FROM published_snapshot AS published
+            JOIN weekly_mail_snapshot AS mail USING (snapshot_id)
+            ORDER BY report_week, mail.mail_id
+        """
+        published_mail = seed.query(history_query)
+        object_ids = {f"Объект {index}": card["id"] for index, card in enumerate(seed.layout["objects"])}
+        links = []
+        for section in seed.layout["mail"]["sections"]:
+            key = section["key"]
+            values = seed.rows[f"mail.{key}"]
+            for index, row in enumerate(values):
+                if row:
+                    links.append({"section": key, "direction": row[0], "number": row[1],
+                                  "object_id": object_ids[row[8]]})
+                values[index] = row[:8] if row else ["вх"] + [""] * 7
+        seed.layout["mail"]["object_links"] = links
+        seed.layout_file.write_text(json.dumps(seed.layout))
+        seed.rows["mail.headers"] = [seed.rows["mail.headers"][0][:8]]
+        seed.rows.pop("mail.current_header")
+        seed.ranges = {spec.range_a1: spec.key for spec in fixture.sheets_source.range_specs(seed.layout)}
+        seed.cli("once")
+        self.assertEqual(seed.query("SELECT mail_id, object_id FROM mail_current ORDER BY mail_id"), before)
+        self.assertEqual(seed.query("SELECT * FROM published_snapshot ORDER BY report_week"), published)
+        self.assertEqual(seed.query(history_query), published_mail)
+
+        # A newly filled row with no mapping is not silently discarded or guessed.
+        placeholder = seed.rows["mail.main"][0]
+        seed.rows["mail.main"][0] = ["вх", "00999", "05.12.2026", "А", "Б", "Письмо", "", ""]
+        seed.cli("once", expected=1)
+        self.assertEqual(report_data.load_report_readiness()["source_validation_error_code"], "mail_object_not_found")
+        seed.cli(*current_publish, expected=1)
+        self.assertEqual(seed.query("SELECT mail_id, object_id FROM mail_current ORDER BY mail_id"), before)
+        self.assertEqual(seed.query("SELECT * FROM published_snapshot ORDER BY report_week"), published)
+        self.assertEqual(seed.query(history_query), published_mail)
+
+        # A formerly populated row that becomes a direction-only placeholder
+        # still counts as a removal. A valid but stale mapping cannot hide it.
+        seed.rows["mail.main"][0] = placeholder
+        seed.rows["mail.main"][1] = placeholder
+        seed.layout["mail"]["sections"][0]["minimum_rows"] = 4
+        seed.layout_file.write_text(json.dumps(seed.layout))
+        with self.assertLogs("dashboard_ingest", level="WARNING") as errors:
+            seed.cli("once", expected=1)
+        token = re.search(r"confirmation=([a-f0-9]{64})", "\n".join(errors.output))[1]
+        self.assertEqual(report_data.load_report_readiness()["source_validation_error_code"], "source_removal_requires_confirmation")
+        seed.cli(*current_publish, expected=1)
+        self.assertEqual(seed.query("SELECT mail_id, object_id FROM mail_current ORDER BY mail_id"), before)
+        self.assertEqual(seed.query("SELECT * FROM published_snapshot ORDER BY report_week"), published)
+        self.assertEqual(seed.query(history_query), published_mail)
+
+        seed.cli("once", "--confirm-removals", token)
+        self.assertIsNone(report_data.load_report_readiness()["source_validation_error_code"])
+        self.assertEqual(seed.query("SELECT count(*) FROM mail_current"), [(7,)])
+        self.assertEqual(seed.query("SELECT * FROM published_snapshot ORDER BY report_week"), published)
+        self.assertEqual(seed.query(history_query), published_mail)
+        seed.smtp.assert_called_once()
