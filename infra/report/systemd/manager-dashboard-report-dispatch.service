@@ -1,0 +1,12 @@
+[Unit]
+Description=Dispatch due manager dashboard reports
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/manager-dashboard
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+ExecStart=/usr/bin/env podman-compose --profile report run --rm --no-deps weekly-report report-dispatch
+TimeoutStartSec=15m

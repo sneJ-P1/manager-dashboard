@@ -89,6 +89,22 @@ def _rows(grids: dict, sheet: str, keys: set[str]):
     require(all(type(key) is str for key in headers) and len(headers) == len(set(headers)), "invalid_headers")
     require(keys <= set(headers), "missing_headers")
     require(all(EXTENSION.fullmatch(k) for k in set(headers) - keys), "unknown_header")
+
+    # Captions are not field keys, but a missing header row can otherwise
+    # silently discard the first record when somebody pastes from row 2.
+    captions = values[1] if len(values) > 1 else []
+    try:
+        valid_captions = isinstance(captions, list) and all(
+            i < len(captions) and isinstance(_cell(captions[i]), str)
+            for i, key in enumerate(headers) if key in keys
+        )
+    except (IngestError, AttributeError, TypeError, ValueError):
+        valid_captions = False
+    if not valid_captions:
+        exc = IngestError("mtp_invalid_caption")
+        exc.location = f"{sheet}:2"
+        raise exc
+
     for number, cells in enumerate(values[2:], 3):
         try:
             require(not any(_cell(cell) is not None for cell in cells[len(headers):]), "unkeyed_cell")

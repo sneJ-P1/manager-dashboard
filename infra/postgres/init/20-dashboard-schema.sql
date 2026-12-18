@@ -19,3 +19,6 @@ RESET ROLE;
 \i /migrations/015-report-backup-ownership.sql
 \i /migrations/016-report-readiness.sql
 \i /migrations/017-mtp-v2.sql
+\i /migrations/018-report-schedules.sql
+\i /migrations/019-source-validation-gate.sql
+\i /migrations/020-object-navigation.sql

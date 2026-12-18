@@ -173,6 +173,12 @@ def publish_once(
         with conn:
             with conn.cursor() as cursor:
                 cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                try:
+                    cursor.execute("SELECT EXISTS (SELECT 1 FROM v_source_validation_block)")
+                except psycopg2.errors.UndefinedTable as exc:
+                    raise IngestError("snapshot_source_gate_upgrade_required") from exc
+                if cursor.fetchone()[0]:
+                    raise IngestError("snapshot_source_validation_failed")
                 layout = read_layout()
                 mode = format_name(layout)
                 assert_compatible(cursor, mode)

@@ -1,0 +1,24 @@
+version: 1
+jobs:
+  - id: weekly-overview
+    name: Еженедельный обзор объектов
+    enabled: false
+    day: mon
+    time: "09:45"
+    period: current
+    recipients:
+      - director@example.invalid
+      - deputy@example.invalid
+
+  - id: friday-summary
+    name: Пятничная сводка по объектам
+    enabled: false
+    day: fri
+    time: "16:00"
+    period: current
+    recipients:
+      - director@example.invalid
+    summary_fields:
+      - short_status
+    # Optional: explicit object_ids must all exist in the chosen snapshot.
+    # object_ids: [obj-041]

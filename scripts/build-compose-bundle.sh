@@ -8,11 +8,15 @@ commit="$(git -C "$repo_root" rev-parse --short=12 "$revision")"
 archive="$output_directory/manager-dashboard-compose-$commit.tar.gz"
 
 mkdir -p "$output_directory"
+paths=(.dockerignore .gitignore .env.example README.md compose.yaml docs infra ingest)
+if git -C "$repo_root" cat-file -e "$revision:templates/mtp-v2" 2>/dev/null; then
+    paths+=(templates/mtp-v2)
+fi
 git -C "$repo_root" archive \
     --format=tar.gz \
     --prefix=manager-dashboard/ \
     "$revision" \
-    .dockerignore .gitignore .env.example README.md compose.yaml docs infra ingest templates \
+    "${paths[@]}" \
     > "$archive"
 (cd "$output_directory" && sha256sum "${archive##*/}" > "${archive##*/}.sha256")
 

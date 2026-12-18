@@ -2,3 +2,4 @@ google-auth==2.43.0
 psycopg2-binary==2.9.9
 requests==2.32.4
 reportlab==5.1.3
+PyYAML==6.0.3

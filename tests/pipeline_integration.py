@@ -7,15 +7,21 @@ import re
 import sys
 import tempfile
 import unittest
+from contextlib import closing
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock, patch
 
 import app
 import pipeline_db
 import report_data
+import report_schedule
 import sheets_source
 from report_pdf import TZ
 
@@ -36,10 +42,12 @@ class PipelineTests(unittest.TestCase):
             "REPORT_OUTPUT_DIR": str(self.output),
             "REPORT_DELIVERY_MODE": "smtp",
             "REPORT_RECIPIENT": "manager@example.org",
+            "REPORT_ALLOWED_RECIPIENT_DOMAINS": "example.org",
             "REPORT_SENDER": "sender@example.org",
             "SMTP_HOST": "relay.example.org",
         }, clear=True))
         (root / "fake.json").touch()
+        self.cell_errors = set()
         self.layout = json.loads(Path(__file__).with_name("source-layout.json").read_text())
         self.layout_file.write_text(json.dumps(self.layout))
         self.rows = {
@@ -73,11 +81,34 @@ class PipelineTests(unittest.TestCase):
     def fake_get(self, url, *, params, timeout):
         response = Mock(ok=True, status_code=200)
         if "ranges" in params:
-            self.assertTrue(url.endswith("/values:batchGet"))
+            self.assertTrue(url.startswith("https://sheets.googleapis.com/v4/spreadsheets/"))
+            self.assertNotIn("/values/", url)
+            self.assertIn("effectiveValue(errorValue)", params["fields"])
             self.sheets_calls.append(len(params["ranges"]))
+            tabs = defaultdict(list)
+            for span in params["ranges"]:
+                quoted_tab, addresses = span.rsplit("!", 1)
+                tab = quoted_tab[1:-1].replace("''", "'")
+                col, row = re.fullmatch(r"([A-Z]+)([0-9]+)", addresses.split(":")[0]).groups()
+                start_col = 0
+                for letter in col:
+                    start_col = start_col * 26 + ord(letter) - ord("A") + 1
+                key = self.ranges[span]
+                row_data = []
+                for row_index, values in enumerate(self.rows[key]):
+                    cells = []
+                    for col_index, value in enumerate(values):
+                        cell = {} if value is None else {"formattedValue": str(value)}
+                        if (key, row_index, col_index) in self.cell_errors:
+                            cell["effectiveValue"] = {"errorValue": {"type": "REF"}}
+                        cells.append(cell)
+                    row_data.append({"values": cells})
+                tabs[tab].append({
+                    "startRow": int(row) - 1, "startColumn": start_col - 1, "rowData": row_data,
+                })
             response.json.return_value = {
-                "spreadsheetId": url.split("/")[-2],
-                "valueRanges": [{"range": r, "values": self.rows[self.ranges[r]]} for r in params["ranges"]],
+                "spreadsheetId": url.split("/")[-1],
+                "sheets": [{"properties": {"title": title}, "data": data} for title, data in tabs.items()],
             }
         else:
             response.json.return_value = {"modifiedTime": "2026-12-05T00:00:00Z"}
@@ -142,6 +173,7 @@ class PipelineTests(unittest.TestCase):
         self.cli("report-check")
         self.cli("report")
         self.smtp.assert_called_once()
+        self.check_scheduled_reports(monday)
 
         # A layout-only change also invalidates the last verification.
         self.layout["mail"]["sections"][0]["minimum_rows"] = 5
@@ -181,7 +213,84 @@ class PipelineTests(unittest.TestCase):
         self.cli("report", "--week", monday, expected=1)
         self.smtp.assert_called_once()
 
-        with patch.dict(os.environ, {"SOURCE_FORMAT": "mtp-v2", "MTP_SPREADSHEET_ID": "pilot"}):
-            with self.assertLogs("dashboard_ingest", level="ERROR") as logs:
-                self.cli("once", expected=1)
-            self.assertIn("source_format_migration_required", logs.output[0])
+    def check_scheduled_reports(self, monday):
+        now = datetime.now(TZ).replace(second=0, microsecond=0)
+        schedule_path = self.output / "schedule.yml"
+        day = report_schedule.DAYS[now.weekday()]
+        schedule_path.write_text(f"""version: 1
+jobs:
+  - id: overview
+    name: Test overview
+    enabled: true
+    day: {day}
+    time: "{now:%H:%M}"
+    period: current
+    recipients: [manager@example.org, deputy@example.org]
+  - id: short
+    name: Test short
+    enabled: true
+    day: {day}
+    time: "{now:%H:%M}"
+    period: current
+    object_ids: [pilot-object-01]
+    summary_fields: [short_status]
+    recipients: [manager@example.org]
+""")
+
+        def pretend_relay(message):
+            if str(message["To"]) == "deputy@example.org":
+                raise report_data.ReportError("smtp_delivery_failed", delivery_uncertain=True)
+
+        with patch.dict(os.environ, {
+            "REPORT_SCHEDULE_CONFIG": str(schedule_path), "REPORT_SCHEDULES_ENABLED": "true",
+        }), patch("report_schedule._smtp_send", side_effect=pretend_relay) as relay:
+            self.cli("report-schedule-check")
+            self.cli("report-preview", "--job", "overview", "--week", monday)
+            preview, = list(self.output.glob("preview/overview/*/report.pdf"))
+            attachments = sorted(preview.parent.glob("*.eml"))
+            self.assertEqual(len(attachments), 2)
+            for file, recipient in zip(attachments, ("manager@example.org", "deputy@example.org")):
+                message = BytesParser(policy=policy.default).parsebytes(file.read_bytes())
+                self.assertEqual(message["To"], recipient)
+                self.assertEqual(next(message.iter_attachments()).get_payload(decode=True), preview.read_bytes())
+            relay.assert_not_called()
+            self.cli("report", expected=1)  # old timer cannot send in scheduled mode
+            self.cli("report-check", expected=1)
+            with patch.object(report_schedule, "_recent_slot", return_value=now), \
+                 patch.object(report_schedule, "build_pdf", wraps=report_schedule.build_pdf) as builds:
+                with patch("report_schedule.load_report_data", side_effect=report_data.ReportError("report_week_not_ready")):
+                    self.cli("report-dispatch", expected=1)
+                    relay.assert_not_called()
+                    builds.assert_not_called()
+                self.cli("report-dispatch", expected=1)  # second address is uncertain, other job still runs
+                self.cli("report-dispatch")  # same two slots must not send again
+                self.assertEqual(builds.call_count, 2)
+                self.assertEqual(
+                    [obj["object_id"] for obj in builds.call_args.args[0].objects], ["pilot-object-01"],
+                )
+            self.assertEqual([str(call.args[0]["To"]) for call in relay.call_args_list],
+                             ["manager@example.org", "deputy@example.org", "manager@example.org"])
+            overview, _ = report_schedule.load_jobs(schedule_path, smtp=True)
+            data = report_data.load_report_data(now.date() - timedelta(days=now.weekday()))
+            self.assertFalse(report_schedule._claim(overview, now, data))
+            another = replace(overview, id="concurrency-check")
+            simultaneous = Barrier(2)
+
+            def try_claim():
+                simultaneous.wait(timeout=5)
+                return report_schedule._claim(another, now, data)
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                claims = [executor.submit(try_claim) for _ in range(2)]
+                self.assertEqual(sorted(claim.result(timeout=15) for claim in claims), [False, True])
+        with patch.dict(os.environ, {"DASHBOARD_DB_USER": "dashboard_reader"}), \
+             closing(report_data.db_connect()) as reader, reader.cursor() as cursor:
+            cursor.execute("""
+                SELECT schedule_id, revision, status, recipient_index FROM v_report_operation_log
+                WHERE scheduled_for IS NOT NULL ORDER BY schedule_id, recipient_index
+            """)
+            self.assertEqual(cursor.fetchall(), [
+                ("overview", 1, "accepted_by_relay", 1),
+                ("overview", 1, "delivery_unknown", 2),
+                ("short", 1, "accepted_by_relay", 1),
+            ])

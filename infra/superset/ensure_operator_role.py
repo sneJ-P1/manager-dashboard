@@ -6,11 +6,13 @@ from superset.app import create_app
 app = create_app()
 with app.app_context():
     security = app.appbuilder.sm
+    gamma = security.find_role("Gamma")
+    if gamma is None:
+        raise RuntimeError("superset_gamma_role_missing")
     security.add_role("DashboardOperator")
     operator_role = security.find_role("DashboardOperator")
     if operator_role is None:
         raise RuntimeError("superset_operator_role_missing")
-    gamma = security.find_role("Gamma")
     # Keep configuration archives with administrators. Data queries still use dashboard access.
     for grant in list(gamma.permissions):
         if (
@@ -27,9 +29,6 @@ with app.app_context():
                 raise RuntimeError(
                     "Set a generated SUPERSET_OPERATOR_PASSWORD before creating operator-demo"
                 )
-            gamma = security.find_role("Gamma")
-            if gamma is None:
-                raise RuntimeError("superset_gamma_role_missing")
             user = security.add_user(
                 username=username,
                 first_name="Демо",

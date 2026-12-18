@@ -1,0 +1,10 @@
+[Unit]
+Description=Check configured manager dashboard report schedules every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=10s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

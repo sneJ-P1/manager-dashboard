@@ -11,9 +11,9 @@ RUN apt-get update \
 COPY ingest/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir --disable-pip-version-check -r /app/requirements.txt
 RUN mkdir -p /run/config \
-    && touch /run/manager-dashboard-secrets/google-service-account.json /run/config/source-layout.json
+    && touch /run/manager-dashboard-secrets/google-service-account.json /run/config/source-layout.json /run/config/report-schedules.yml
 COPY ingest/app.py ingest/pipeline_db.py ingest/polling.py ingest/publication.py \
-     ingest/report.py ingest/report_data.py ingest/report_pdf.py ingest/sheets_source.py \
+     ingest/report.py ingest/report_schedule.py ingest/report_data.py ingest/report_pdf.py ingest/sheets_source.py \
      ingest/source.py ingest/mtp_source.py ingest/tasks.py \
      ingest/source-layout.json /app/
 

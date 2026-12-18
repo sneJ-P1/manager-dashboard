@@ -149,7 +149,14 @@ def load_report_data(report_week: date | None, *, require_ready: bool = False) -
 
 
 def _read_readiness(cursor: psycopg2.extensions.cursor) -> dict[str, Any]:
-    cursor.execute("SELECT * FROM v_report_readiness")
+    try:
+        cursor.execute("""
+            SELECT readiness.*, blocker.error_code AS source_validation_error_code
+            FROM v_report_readiness AS readiness
+            LEFT JOIN v_source_validation_block AS blocker ON true
+        """)
+    except psycopg2.errors.UndefinedTable as exc:
+        raise ReportError("report_readiness_upgrade_required") from exc
     result = cursor.fetchone()
     if result is None:
         raise ReportError("report_readiness_unavailable")
@@ -157,6 +164,8 @@ def _read_readiness(cursor: psycopg2.extensions.cursor) -> dict[str, Any]:
 
 
 def validate_readiness(readiness: dict[str, Any]) -> None:
+    if readiness.get("source_validation_error_code"):
+        raise ReportError("report_source_validation_failed")
     if not readiness["sources_fresh"]:
         raise ReportError("report_sources_not_fresh")
     if readiness["Изменились после публикации"] > 0:

@@ -12,9 +12,12 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import requests
+
 import app
 import mtp_source
 import pipeline_db
+import report_data
 from report_pdf import TZ
 
 
@@ -42,6 +45,7 @@ class MtpPipelineTests(unittest.TestCase):
         self.output = root / "output"
         self.enterContext(patch.dict(os.environ, {
             "DASHBOARD_DB_HOST": "127.0.0.1",
+            "DASHBOARD_DB_PORT": os.getenv("PGPORT", "5432"),
             "DASHBOARD_DB_PASSWORD": "test",
             "GOOGLE_SERVICE_ACCOUNT_FILE": str(root / "fake.json"),
             "REPORT_OUTPUT_DIR": str(self.output),
@@ -50,16 +54,20 @@ class MtpPipelineTests(unittest.TestCase):
         }, clear=True))
         self.now = date(2026, 12, 16)
         due = self.now - timedelta(days=1)
+        self.attribute_text = "Источник <метка> & текст"
+        self.html_attribute = "<span>Источник &lt;метка&gt; &amp; текст</span>"
+        self.url = "https://example.org/item?first=1&second=2"
+        self.html_url = "<span>https://example.org/item?first=1&amp;second=2</span>"
         self.rows = {
             "Объекты": [
-                ["a", "Первый", "Владелец", self.now, "Нужно решение", "Описание", "Выбрать вариант",
-                 "Подготовка", "Риск", "Да", None, None],
+                ["a", "Первый", self.attribute_text, self.now, "Нужно решение", "Описание", self.attribute_text,
+                 self.attribute_text, self.attribute_text, "Да", None, None],
                 ["b", "Архив", "Владелец", self.now, "Нужно решение", "Описание", "Старый вопрос",
                  "Подготовка", None, "Нет", None, None],
             ],
             "Письма": [
                 ["m1", "a", "вх", "0007", self.now, "Входящее", "Да", "От", "Кому",
-                 "Основные письма", None, None, "https://example.org/a"],
+                 "Основные письма", None, None, self.url],
                 ["m2", "a", "исх", "0007", self.now, "Частичный ответ", "Нет", "От", "Кому",
                  "Текущая переписка", "m1", None, None],
             ],
@@ -74,11 +82,12 @@ class MtpPipelineTests(unittest.TestCase):
                  None, None, None, None],
             ],
             "Блоки": [
-                ["x1", "a", "Другое", "Одинаковый заголовок", "Содержимое", 3, "https://example.org/block"],
+                ["x1", "a", self.attribute_text, "Одинаковый заголовок", "Содержимое", 3, self.url],
                 ["x2", "a", "Другое", "Одинаковый заголовок", "Другой текст", 1, None],
             ],
         }
-        lists = {**mtp_source.FIXED, "stage": {"Подготовка"}, "block_kind": {"Другое"}}
+        lists = {**mtp_source.FIXED, "stage": {"Подготовка", self.attribute_text},
+                 "block_kind": {"Другое", self.attribute_text}}
         self.headers = {key: [k.rstrip("?") for k in spec.split()] for key, spec in mtp_source.FIELDS.items()}
         self.headers["Справочники"] = list(lists)
         self.rows["Справочники"] = [[values[i] if i < len(values) else None for values in map(sorted, lists.values())]
@@ -105,7 +114,7 @@ class MtpPipelineTests(unittest.TestCase):
                 "data": [{"startRow": 1, "startColumn": 1, "rowData": [{"values": [cell("mtp-2.0")]}]}],
             }]
             for name, head in self.headers.items():
-                values = [head, ["Подписи"], *self.rows[name]]
+                values = [head, [f"Подпись {field}" for field in head], *self.rows[name]]
                 sheets.append({
                     "properties": {"title": name},
                     "data": [{"rowData": [{"values": [cell(value) for value in row]} for row in values]}],
@@ -125,6 +134,70 @@ class MtpPipelineTests(unittest.TestCase):
         with patch.object(sys, "argv", ["app.py", *args]), redirect_stdout(stream):
             self.assertEqual(app.main(), expected, (args, stream.getvalue()))
         return stream.getvalue()
+
+    def assert_display_contract(self, cursor, monday):
+        attrs = (self.html_attribute,) * 4
+        self.assertEqual(self.query(
+            'SELECT "Ответственный", "Этап", "Нужно решить", "Риск" FROM v_manager_object_current', cursor,
+        ), [attrs])
+        detail, = self.query(
+            """SELECT "Название", "Ответственный", "Этап", "Нужно решить", "Риск", "В портфеле"
+               FROM v_manager_object_detail_by_week WHERE object_id = 'a'""", cursor,
+        )
+        self.assertTrue(detail[0].startswith('<a href="/superset/dashboard/object-detail/?native_filters='))
+        self.assertIn(monday, detail[0])
+        self.assertEqual(detail[1:], (*attrs, "Да"))
+        self.assertEqual(self.query(
+            'SELECT object_id, "В портфеле" FROM v_manager_object_detail_by_week ORDER BY object_id', cursor,
+        ), [("a", "Да"), ("b", "Нет")])
+        self.assertEqual(self.query(
+            '''SELECT "Тип блока", "Ссылка" FROM v_manager_status_detail_by_week WHERE position = 2''',
+            cursor,
+        ), [(self.html_attribute, self.html_url)])
+        self.assertEqual(self.query(
+            'SELECT mail_id, "Нужен ответ", "Ответ на письмо", "Ссылка" '
+            'FROM v_manager_mail_detail_by_week ORDER BY mail_id', cursor,
+        ), [("m1", "Да", None, self.html_url), ("m2", "Нет", "m1", None)])
+        self.assertEqual(self.query(
+            '''SELECT mail_id, source_attributes ->> 'url' FROM v_mail_by_week ORDER BY mail_id''',
+            cursor,
+        ), [("m1", self.url), ("m2", None)])
+
+    def assert_rejection_gate(self, publish, formula):
+        published = self.query("SELECT * FROM published_snapshot")
+        accepted = self.query("SELECT source_key, last_run_id FROM source_state ORDER BY source_key")
+        before = self.rows["Письма"][0][3]
+        self.rows["Письма"][0][3] = formula
+        self.cli("once", expected=1)
+        self.assertEqual(report_data.load_report_readiness()["source_validation_error_code"], "mtp_formula_or_error")
+        # A transient network failure is not an accepted poll and cannot undo the rejection.
+        with patch("sheets_source.SheetsReader._get", side_effect=requests.Timeout):
+            self.cli("once", expected=1)
+        self.assertEqual(report_data.load_report_readiness()["source_validation_error_code"], "mtp_formula_or_error")
+        with self.assertLogs("dashboard_ingest", level="ERROR") as errors:
+            self.cli(*publish, expected=1)
+        self.assertIn("snapshot_source_validation_failed", "\n".join(errors.output))
+        self.assertIn("report_source_validation_failed", self.cli("report-check", expected=1))
+        with patch.dict(os.environ, {
+            "REPORT_DELIVERY_MODE": "smtp",
+            "REPORT_RECIPIENT": "manager@example.org",
+            "REPORT_ALLOWED_RECIPIENT_DOMAINS": "example.org",
+            "REPORT_SENDER": "sender@example.org",
+            "SMTP_HOST": "relay.example.org",
+        }):
+            self.assertIn("report_source_validation_failed", self.cli("report", expected=1))
+        self.smtp.assert_not_called()
+        self.assertEqual(self.query("SELECT * FROM published_snapshot"), published)
+        self.assertEqual(self.query("SELECT source_key, last_run_id FROM source_state ORDER BY source_key"), accepted)
+
+        with patch.dict(os.environ, {"SOURCE_FORMAT": "unknown"}):
+            self.cli("once", expected=1)
+        self.assertEqual(report_data.load_report_readiness()["source_validation_error_code"], "source_format_invalid")
+        self.rows["Письма"][0][3] = before
+        self.cli("once")
+        self.assertIsNone(report_data.load_report_readiness()["source_validation_error_code"])
+        self.assertEqual(self.query("SELECT * FROM published_snapshot"), published)
+        self.cli("report-check")
 
     def test_pilot_cli_publication_and_rejection_paths(self):
         today = datetime.now(TZ).date()
@@ -149,6 +222,7 @@ class MtpPipelineTests(unittest.TestCase):
                 conn.cursor(),
             ), [("t1", "m1", "Просрочено", "Да"), ("t2", "m1", "Срок сегодня", "Да"),
                 ("t3", None, "Без срока", "Нет"), ("t4", None, "План", "Да")])
+            self.assert_display_contract(conn.cursor(), monday)
         finally:
             conn.close()
         self.cli("report-check")
@@ -163,6 +237,7 @@ class MtpPipelineTests(unittest.TestCase):
         self.cli("once")
         self.cli(*publish)
         self.assertEqual(self.query("SELECT revision, source_format FROM weekly_snapshot"), [(1, "mtp-v2")])
+        self.assert_rejection_gate(publish, formula)
 
         # Malformed inputs and unresolved business rules fail without changing current values.
         for table, row, col, bad, error in [
@@ -181,6 +256,9 @@ class MtpPipelineTests(unittest.TestCase):
             with self.assertLogs("dashboard_ingest", level="ERROR") as logs:
                 self.cli("once", expected=1)
             self.assertIn("source_format_migration_required", logs.output[0])
+        self.assertEqual(
+            report_data.load_report_readiness()["source_validation_error_code"], "source_format_migration_required",
+        )
 
         # Task-only changes create a genuine revision. The old one remains intact.
         index = self.headers["Контроль"].index("action")
