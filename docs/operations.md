@@ -267,15 +267,16 @@ systemctl --user list-timers --all 'manager-dashboard-*'
 | 014 | `015-report-backup-ownership.sql`, затем шаг с 015 |
 | 015 | `016-report-readiness.sql`, затем шаг с 016. |
 | 016 | `018-report-schedules.sql`: реестр слотов и журнал. Затем шаг с 018. Номер 017 зарезервирован и не требуется. |
-| 018 | `019-source-validation-gate.sql`: блокировка публикации и рассылки при отклонении содержимого. |
-| 019 | Дополнительные SQL-файлы для этой версии не нужны. |
+| 018 | `019-source-validation-gate.sql`: блокировка публикации и рассылки при отклонении содержимого, затем шаг с 019. |
+| 019 | `020-object-navigation.sql`: ссылки на карточки и экранирование полей отображения. |
+| 020 | Дополнительные SQL-файлы для этой версии не нужны. |
 
-Пример **для базы на 018**. Если база на 016, сначала тем же вызовом примените `018-report-schedules.sql`. Оба шага нужны и при отключённой отправке по YAML. Перед переходом на реальный SMTP добавьте в рабочий `.env` согласованные `REPORT_ALLOWED_RECIPIENT_DOMAINS`. При первой ошибке остановите переход.
+Пример **для базы на 019**. Если база на 016 или 018, сначала тем же вызовом примените все недостающие файлы из таблицы. Миграции нужны и при отключённой отправке по YAML. Перед переходом на реальный SMTP добавьте в рабочий `.env` согласованные `REPORT_ALLOWED_RECIPIENT_DOMAINS`. При первой ошибке остановите переход.
 
 ```sh
 podman-compose exec -T postgres pg_isready -h 127.0.0.1 -U postgres -d dashboard_data
 podman-compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres \
-  -d dashboard_data -f /migrations/019-source-validation-gate.sql
+  -d dashboard_data -f /migrations/020-object-navigation.sql
 ```
 
 После успешных миграций пересоздайте рабочие сервисы и обновите панели:

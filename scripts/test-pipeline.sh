@@ -31,9 +31,10 @@ run_suite() {
         fi
         sleep 1
     done
-    for migration in 016-report-readiness.sql 018-report-schedules.sql 019-source-validation-gate.sql; do
+    for migration in 016-report-readiness.sql 018-report-schedules.sql 019-source-validation-gate.sql 020-object-navigation.sql; do
         podman exec "$cid" psql -v ON_ERROR_STOP=1 -U postgres -d dashboard_data -f "/migrations/$migration"
     done
+    podman exec -i "$cid" psql -X -v ON_ERROR_STOP=1 -U postgres -d dashboard_data < tests/object_navigation.sql
     podman run --pull=never --rm --network "container:$cid" -e PIPELINE_TEST_DB=isolated \
         -v "$stage/app:/app:ro,Z" --workdir /app --entrypoint python \
         "${INGEST_TEST_IMAGE:-localhost/manager-dashboard_ingester:latest}" \

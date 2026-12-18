@@ -34,6 +34,11 @@ EXPECTED = {
         "История отчётной почты": "v_report_operation_log",
     },
 }
+LINK_TABLES = {
+    "v_manager_attention_current", "v_manager_object_current", "v_manager_object_changes",
+    "v_manager_object_by_week", "v_manager_status_block_by_week", "v_manager_object_detail_by_week",
+    "v_manager_status_detail_by_week", "v_manager_object_changes_by_week", "v_manager_mail_detail_by_week",
+}
 
 
 class ProvisionTests(unittest.TestCase):
@@ -63,6 +68,10 @@ class ProvisionTests(unittest.TestCase):
                 columns = params["all_columns"]
                 self.assertTrue(columns)
                 self.assertLessEqual(set(columns), set(provision.DATASET_COLUMNS[table]))
+                if table in LINK_TABLES:
+                    self.assertTrue(params["allow_render_html"], table)
+                    self.assertIn("Объект" if table == "v_manager_mail_detail_by_week" else "Название", columns)
+                    self.assertNotIn("Название для фильтра", columns)
                 for rule in params["conditional_formatting"]:
                     self.assertIn(rule["column"], columns)
                 if table == "v_manager_source_health":
@@ -78,6 +87,11 @@ class ProvisionTests(unittest.TestCase):
 
             filters = json.loads(dashboard["json_metadata"])["native_filter_configuration"]
             for native_filter in filters:
+                if native_filter["id"] in {"NATIVE_FILTER-projects", "NATIVE_FILTER-history-projects"}:
+                    self.assertEqual(
+                        {target["column"]["name"] for target in native_filter["targets"]},
+                        {"Название для фильтра"},
+                    )
                 included = set(chart_ids) - set(native_filter["scope"]["excluded"])
                 self.assertEqual(
                     {charts[i]["datasource_id"] for i in included},

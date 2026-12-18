@@ -284,7 +284,7 @@ DATASET_COLUMNS = {
         "Название", "Статус", "Краткая сводка", "Название для фильтра", "object_id",
     ],
     "v_manager_attention_current": [
-        "Название", "Статус", "Краткая сводка",
+        "Название", "Статус", "Краткая сводка", "Название для фильтра",
     ],
     "v_manager_status_block_current": [
         "Название", "Раздел", "Описание",
@@ -297,10 +297,10 @@ DATASET_COLUMNS = {
         "object_id",
     ],
     "v_manager_status_block_by_week": [
-        "Неделя отчёта", "Название", "Раздел", "Описание",
+        "Неделя отчёта", "Название", "Раздел", "Описание", "Название для фильтра",
     ],
     "v_manager_object_changes": [
-        "Название", "Признак", "Новое значение", "Предыдущее значение",
+        "Название", "Признак", "Новое значение", "Предыдущее значение", "Название для фильтра",
     ],
     "v_manager_object_detail_by_week": [
         "report_week", "Неделя отчёта", "object_id", "Название", "Статус", "Краткая сводка",
@@ -403,7 +403,7 @@ def chart_specs() -> dict[str, list[ChartSpec]]:
                 "v_manager_attention_current",
                 ["Название", "Статус", "Краткая сводка"],
                 "Объекты, по которым нужна реакция. Если их нет, список пуст.",
-                {"conditional_formatting": status_formatting, "page_length": 3},
+                {"conditional_formatting": status_formatting, "page_length": 3, "allow_render_html": True},
             ),
             (
                 "Статусы объектов",
@@ -417,7 +417,7 @@ def chart_specs() -> dict[str, list[ChartSpec]]:
                 "v_manager_object_changes",
                 ["Название", "Признак", "Новое значение", "Предыдущее значение"],
                 "Изменения с известным предыдущим значением за все загрузки. Первичная загрузка не учитывается.",
-                {"page_length": 5},
+                {"page_length": 5, "allow_render_html": True},
             ),
             (
                 "Свежесть данных",
@@ -447,7 +447,7 @@ def chart_specs() -> dict[str, list[ChartSpec]]:
                 "v_manager_status_block_by_week",
                 ["Название", "Раздел", "Описание"],
                 "Сохранённые сведения по объектам за выбранную неделю.",
-                {},
+                {"allow_render_html": True},
             ),
         ],
         "object-detail": [
@@ -456,31 +456,31 @@ def chart_specs() -> dict[str, list[ChartSpec]]:
                 "v_manager_object_detail_by_week",
                 ["Неделя отчёта", "Название", "Статус", "Краткая сводка", "Основание", "Краткое описание", "Данные на дату"],
                 "Основные сведения по объекту за выбранную неделю.",
-                {"page_length": 1},
+                {"page_length": 1, "allow_render_html": True},
             ),
             (
                 "Рабочие блоки объекта",
                 "v_manager_status_detail_by_week",
-                ["Раздел", "Описание"],
+                ["Название", "Раздел", "Описание"],
                 "Рабочие разделы и сведения из статусной таблицы.",
-                {"page_length": 20},
+                {"page_length": 20, "allow_render_html": True},
             ),
             (
                 "Что изменилось на объекте",
                 "v_manager_object_changes_by_week",
-                ["Признак", "Новое значение", "Предыдущее значение"],
+                ["Название", "Признак", "Новое значение", "Предыдущее значение"],
                 "Сравнение с непосредственно предыдущей опубликованной календарной неделей.",
-                {"page_length": 10},
+                {"page_length": 10, "allow_render_html": True},
             ),
             (
                 "Письма и документы",
                 "v_manager_mail_detail_by_week",
                 [
-                    "Направление", "№", "Дата", "Отправитель", "Адресат", "Содержание",
+                    "Объект", "Направление", "№", "Дата", "Отправитель", "Адресат", "Содержание",
                     "Контрольный срок", "Статус / комментарий", "Раздел",
                 ],
                 "Входящие и исходящие письма, связанные с выбранным объектом и неделей.",
-                {"page_length": 10},
+                {"page_length": 10, "allow_render_html": True},
             ),
         ],
         "portfolio-updates": [
@@ -627,8 +627,8 @@ def dashboard_payloads(
         overview: [
             native_filter(overview, "projects", "Объекты", {
                 "v_manager_object_current": "Название для фильтра",
-                "v_manager_attention_current": "Название",
-                "v_manager_object_changes": "Название",
+                "v_manager_attention_current": "Название для фильтра",
+                "v_manager_object_changes": "Название для фильтра",
             }),
         ],
         history: [
@@ -639,7 +639,7 @@ def dashboard_payloads(
             ),
             native_filter(history, "history-projects", "Объекты", {
                 "v_manager_object_by_week": "Название для фильтра",
-                "v_manager_status_block_by_week": "Название",
+                "v_manager_status_block_by_week": "Название для фильтра",
             }),
         ],
         detail: [

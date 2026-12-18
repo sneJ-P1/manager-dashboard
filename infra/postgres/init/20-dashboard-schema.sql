@@ -20,3 +20,4 @@ RESET ROLE;
 \i /migrations/016-report-readiness.sql
 \i /migrations/018-report-schedules.sql
 \i /migrations/019-source-validation-gate.sql
+\i /migrations/020-object-navigation.sql

@@ -70,11 +70,13 @@
 | --- | --- | --- |
 | `portfolio-overview/` | `v_manager_object_current`, `v_manager_attention_current`, `v_manager_object_changes`, `v_manager_source_health` | Текущие значения. Ссылка объекта ведёт на максимальную опубликованную неделю. |
 | `portfolio-history/` | `v_manager_published_weeks`, `v_manager_object_by_week`, `v_manager_status_block_by_week` | Неделя и при необходимости несколько объектов. |
-| `object-detail/` | `v_manager_object_detail_by_week`, `v_manager_status_detail_by_week`, `v_manager_object_changes_by_week`, `v_manager_mail_detail_by_week` | Один ID, одна неделя. [Функция ссылки](../infra/postgres/migrations/011-object-detail-dashboard.sql) кодирует фильтры Superset. |
+| `object-detail/` | `v_manager_object_detail_by_week`, `v_manager_status_detail_by_week`, `v_manager_object_changes_by_week`, `v_manager_mail_detail_by_week` | Один ID, одна неделя. [Функция ссылки](../infra/postgres/migrations/020-object-navigation.sql) кодирует фильтры Superset. |
 | `portfolio-updates/` | `v_manager_ingest_log` | Последние операции без технических кодов. |
 | `portfolio-logs/` | `v_report_readiness`, `v_source_health`, `v_ingest_log`, `v_report_operation_log` | Оператор и администратор. Фильтры попыток загрузки не должны скрывать отправки отчётов. |
 
 Изменения разметки пяти управляемых панелей в интерфейсе могут быть перезаписаны при следующей настройке. Меняйте декларации в коде. Разграничение обеспечивается ролями Superset, не фильтрами и не построчной политикой БД.
+
+Ссылка строится с относительным адресом карточки. ID и неделя кодируются в фильтр, название в самой ссылке экранируется как текст. В [Superset 6.1](https://github.com/apache/superset/blob/6.1.0/superset-frontend/plugins/plugin-chart-table/src/TableChart.tsx) разрешение HTML действует на всю диаграмму, поэтому все остальные показываемые текстовые поля из источника также экранируются в витринах отображения. Фильтры объектов читают отдельное обычное название без разметки, а PDF продолжает брать исходный текст из отчётных витрин. Для выгрузки исходных значений используйте `v_object_by_week`, `v_status_block_by_week` и `v_mail_by_week`: выгрузка из самой диаграммы может содержать разметку и HTML-сущности.
 
 ## От опубликованной недели до SMTP
 
