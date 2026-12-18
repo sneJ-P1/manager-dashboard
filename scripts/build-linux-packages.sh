@@ -4,6 +4,11 @@ umask 022
 
 repo="$(git rev-parse --show-toplevel)"
 revision="$(git -C "$repo" rev-parse --verify "${1:-HEAD}^{commit}")"
+# The pilot deliberately does not own the same RPM/DEB name and install root.
+if git -C "$repo" cat-file -e "$revision:templates/mtp-v2" 2>/dev/null; then
+    printf 'MTP v2 uses its own Compose bundle; do not build it as the legacy RPM/DEB.\n' >&2
+    exit 1
+fi
 if ! package_version="$(git -C "$repo" show "$revision:packaging/version" 2>/dev/null)"; then
     printf 'Missing packaging/version in %s; build older revisions with their own script.\n' "$revision" >&2
     exit 1
